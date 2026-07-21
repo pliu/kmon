@@ -8,7 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/phuslu/log"
-	"github.com/pliu/datastructs/pkg/stats"
+	"github.com/pliu/go-utils/stats"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/prometheus/client_golang/prometheus"
