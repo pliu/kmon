@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/phuslu/log"
-	"github.com/pliu/datastructs/pkg/set"
+	"github.com/pliu/go-utils/set"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/twmb/franz-go/pkg/kadm"

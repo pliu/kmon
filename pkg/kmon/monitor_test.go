@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/benbjohnson/clock"
-	"github.com/pliu/datastructs/pkg/stats"
+	"github.com/pliu/go-utils/stats"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
