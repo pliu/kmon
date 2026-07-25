@@ -70,9 +70,9 @@ func TestHandleConsumedRecord(t *testing.T) {
 	require.True(t, ok)
 	percentiles, ok := handleConsumedRecordStats.Percentile([]float64{50, 99})
 	require.True(t, ok)
-	t.Logf("Average latency: %.2fµs", avg/1000)
-	t.Logf("Median latency: %dµs", percentiles[0]/1000)
-	t.Logf("p99 latency: %dµs", percentiles[1]/1000)
+	t.Logf("Average latency: %.2fns", avg)
+	t.Logf("Median latency: %dns", percentiles[0])
+	t.Logf("p99 latency: %dns", percentiles[1])
 
 	unusedTime := time.Now()
 	for p := range partitions {
@@ -133,9 +133,9 @@ func TestHandleConsumedRecordMirrored(t *testing.T) {
 	require.True(t, ok)
 	percentiles, ok := handleConsumedRecordStats.Percentile([]float64{50, 99})
 	require.True(t, ok)
-	t.Logf("Average latency: %.2fµs", avg/1000)
-	t.Logf("Median latency: %dµs", percentiles[0]/1000)
-	t.Logf("p99 latency: %dµs", percentiles[1]/1000)
+	t.Logf("Average latency: %.2fns", avg)
+	t.Logf("Median latency: %dns", percentiles[0])
+	t.Logf("p99 latency: %dns", percentiles[1])
 
 	unusedTime := time.Now()
 	for p := range partitions {
