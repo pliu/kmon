@@ -21,6 +21,7 @@ type Monitor struct {
 	consumerClient   clients.KgoClient
 	instanceUUID     string
 	partitions       int
+	probePolicy      probePolicy
 	p2bStats         map[int]*stats.Stats
 	b2cStats         map[int]*stats.Stats
 	e2eStats         map[int]*stats.Stats
@@ -30,12 +31,17 @@ type Monitor struct {
 }
 
 func NewMonitorWithClients(producerClient clients.KgoClient, producerTopic string, consumerClient clients.KgoClient, instanceUUID string, partitions int, sampleFrequency time.Duration, statsWindow time.Duration, isMirror bool) *Monitor {
+	return newMonitorWithClients(producerClient, producerTopic, consumerClient, instanceUUID, partitions, sampleFrequency, statsWindow, isMirror, defaultProbeCapacity(partitions))
+}
+
+func newMonitorWithClients(producerClient clients.KgoClient, producerTopic string, consumerClient clients.KgoClient, instanceUUID string, partitions int, sampleFrequency, statsWindow time.Duration, isMirror bool, capacity int) *Monitor {
 	m := &Monitor{
 		producerClient:  producerClient,
 		producerTopic:   producerTopic,
 		consumerClient:  consumerClient,
 		instanceUUID:    instanceUUID,
 		partitions:      partitions,
+		probePolicy:     newProbePolicy(partitions, capacity),
 		sampleFrequency: sampleFrequency,
 		isMirror:        isMirror,
 	}
@@ -61,35 +67,30 @@ func NewMonitorWithClients(producerClient clients.KgoClient, producerTopic strin
 
 // TODO: Cross-cluster measurements should ignore partitions on e2e and not measure b2c
 func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, error) {
-	var producerClient *kgo.Client
-	var consumerClient *kgo.Client
-	var err error
-	isMirror := false
-
-	if cfg.ConsumerKafkaConfig == nil {
-		producerClient, err = clients.GetFranzGoClient(cfg.ProducerKafkaConfig, cfg.ProducerMonitoringTopic)
-		if err != nil {
-			return nil, err
-		}
-		consumerClient = producerClient
-	} else {
-		producerClient, err = clients.GetFranzGoClient(cfg.ProducerKafkaConfig)
-		if err != nil {
-			return nil, err
-		}
+	capacity := defaultProbeCapacity(partitions)
+	isMirror := cfg.ConsumerKafkaConfig != nil
+	var consumeTopics []string
+	if !isMirror {
+		consumeTopics = []string{cfg.ProducerMonitoringTopic}
+	}
+	producerClient, err := clients.GetProbeClient(cfg.ProducerKafkaConfig, capacity, probeDeliveryBudget, consumeTopics...)
+	if err != nil {
+		return nil, err
+	}
+	consumerClient := producerClient
+	if isMirror {
 		consumerClient, err = clients.GetFranzGoClient(cfg.ConsumerKafkaConfig, cfg.ConsumerMonitoringTopic)
 		if err != nil {
 			producerClient.Close()
 			return nil, err
 		}
-		isMirror = true
 	}
 
 	instanceUUID := uuid.NewString()
 	sampleFrequency := time.Duration(cfg.GetSampleFrequencyMs()) * time.Millisecond
 	statsWindow := time.Duration(cfg.GetStatsWindowSeconds()) * time.Second
 
-	return NewMonitorWithClients(producerClient, cfg.ProducerMonitoringTopic, consumerClient, instanceUUID, partitions, sampleFrequency, statsWindow, isMirror), nil
+	return newMonitorWithClients(producerClient, cfg.ProducerMonitoringTopic, consumerClient, instanceUUID, partitions, sampleFrequency, statsWindow, isMirror, capacity), nil
 }
 
 func (m *Monitor) Start(ctx context.Context) {
