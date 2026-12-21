@@ -19,6 +19,7 @@ type submissionMode int
 
 const (
 	inlineSuccess submissionMode = iota
+	inlineError
 	holdCallback
 	blockSubmission
 )
@@ -26,6 +27,8 @@ const (
 type capturedProbe struct {
 	record   kgo.Record
 	complete func(*kgo.Record, error)
+	ctx      context.Context
+	returned <-chan struct{}
 }
 
 type probeClient struct {
@@ -54,27 +57,36 @@ func (c *probeClient) Produce(ctx context.Context, r *kgo.Record, callback func(
 	c.active++
 	c.calls[r.Partition]++
 	c.mu.Unlock()
+	returned := make(chan struct{})
+	defer close(returned)
 	defer c.leaveCall()
 
 	record := *r
 	record.Key = bytes.Clone(r.Key)
 	record.Value = bytes.Clone(r.Value)
-	probe := capturedProbe{record: record, complete: func(returned *kgo.Record, err error) {
+	probe := capturedProbe{record: record, ctx: ctx, returned: returned, complete: func(returned *kgo.Record, err error) {
 		c.callbackMu.Lock()
 		defer c.callbackMu.Unlock()
 		callback(returned, err)
 	}}
 
 	mode := c.mode[record.Partition]
-	if mode == inlineSuccess {
+	switch mode {
+	case inlineSuccess:
 		probe.complete(r, nil)
+	case inlineError:
+		probe.complete(&kgo.Record{Partition: 0}, kgo.ErrMaxBuffered)
 	}
 	// Receiving the event is a completion barrier for inline callbacks
-	// and an entry barrier for a blocked submission.
+	// (which cancel ctx) and an entry barrier for a blocked submission.
 	select {
 	case c.probes <- probe:
-	case <-ctx.Done():
-		return
+	default:
+		select {
+		case c.probes <- probe:
+		case <-ctx.Done():
+			return
+		}
 	}
 	if mode == blockSubmission {
 		<-ctx.Done()
@@ -314,6 +326,54 @@ func testPartitionStall(t *testing.T, mirror bool, mode submissionMode) {
 	client.requireClosed(t, [3]int{5, 3, 5})
 }
 
+type monitorHarness struct {
+	monitor  *Monitor
+	producer *probeClient
+	consumer *probeClient
+	before   produceCounts
+	warming  <-chan time.Duration
+	timer    *time.Timer
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+func newMonitorHarness(t *testing.T, mirror bool) *monitorHarness {
+	t.Helper()
+	producer := newProbeClient()
+	producer.mode = [3]submissionMode{holdCallback, holdCallback, holdCallback}
+	consumer := producer
+	if mirror {
+		consumer = newProbeClient()
+	}
+	m := NewMonitorWithClients(producer, "source", consumer, "id", 3, time.Hour, 5*time.Minute, mirror)
+	warming := make(chan time.Duration, 1)
+	timer := time.NewTimer(time.Hour)
+	t.Cleanup(func() { timer.Stop() })
+	m.clock.warmupTimer = func(d time.Duration) *time.Timer {
+		warming <- d
+		return timer
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &monitorHarness{
+		monitor: m, producer: producer, consumer: consumer, before: readProduceCounts(t),
+		warming: warming, timer: timer, ctx: ctx, cancel: cancel,
+	}
+}
+
+func (h *monitorHarness) start(t *testing.T) <-chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		h.cancel()
+		await(t, done)
+	})
+	go func() {
+		h.monitor.Start(h.ctx)
+		close(done)
+	}()
+	return done
+}
+
 func TestMonitorCancellation(t *testing.T) {
 	t.Run("parent cancelled before teardown", func(t *testing.T) {
 		client := newProbeClient()
@@ -341,69 +401,45 @@ func TestMonitorCancellation(t *testing.T) {
 	for _, mirror := range []bool{false, true} {
 		for _, phase := range []string{"before start", "warmup", "blocked submission", "polling"} {
 			t.Run(fmt.Sprintf("%s/mirror=%t", phase, mirror), func(t *testing.T) {
-				producer := newProbeClient()
-				producer.mode = [3]submissionMode{holdCallback, holdCallback, holdCallback}
+				h := newMonitorHarness(t, mirror)
 				if phase == "blocked submission" {
-					producer.mode[1] = blockSubmission
+					h.producer.mode[1] = blockSubmission
 				}
-				consumer := producer
-				if mirror {
-					consumer = newProbeClient()
-				}
-				m := NewMonitorWithClients(producer, "source", consumer, "id", 3, time.Hour, 5*time.Minute, mirror)
-				before := readProduceCounts(t)
-				warming := make(chan time.Duration, 1)
-				timer := time.NewTimer(time.Hour)
-				defer timer.Stop()
-				m.warmupTimer = func(d time.Duration) *time.Timer {
-					warming <- d
-					return timer
-				}
-
-				ctx, cancel := context.WithCancel(context.Background())
-				done := make(chan struct{})
-				t.Cleanup(func() {
-					cancel()
-					await(t, done)
-				})
 				if phase == "before start" {
-					cancel()
+					h.cancel()
 				}
-				go func() {
-					m.Start(ctx)
-					close(done)
-				}()
+				done := h.start(t)
 
 				var calls [3]int
 				var saved map[int]capturedProbe
 				if phase != "before start" {
-					require.Equal(t, 3*time.Second, await(t, warming))
-					saved = producer.takeProbes(t, 3)
+					require.Equal(t, 3*time.Second, await(t, h.warming))
+					saved = h.producer.takeProbes(t, 3)
 					calls = [3]int{1, 1, 1}
-					producer.mu.Lock()
-					producer.onClose = func() { saved[0].complete(&kgo.Record{}, kgo.ErrMaxBuffered) }
-					producer.mu.Unlock()
+					h.producer.mu.Lock()
+					h.producer.onClose = func() { saved[0].complete(&kgo.Record{}, kgo.ErrMaxBuffered) }
+					h.producer.mu.Unlock()
 					if phase == "polling" {
-						timer.Reset(0)
-						await(t, consumer.polling)
+						h.timer.Reset(0)
+						await(t, h.consumer.polling)
 					}
 				}
 
-				cancel()
+				h.cancel()
 				await(t, done)
-				require.Empty(t, warming)
-				require.Empty(t, consumer.polling)
-				require.Empty(t, m.publishers)
-				producer.requireClosed(t, calls)
+				require.Empty(t, h.warming)
+				require.Empty(t, h.consumer.polling)
+				require.Empty(t, h.monitor.publishers)
+				h.producer.requireClosed(t, calls)
 				if mirror {
-					consumer.requireClosed(t, [3]int{})
+					h.consumer.requireClosed(t, [3]int{})
 				}
-				requireProduceDeltas(t, m, before, [3]int{}, [3]int{})
+				requireProduceDeltas(t, h.monitor, h.before, [3]int{}, [3]int{})
 				for _, probe := range saved {
 					probe.complete(&probe.record, nil)
 					probe.complete(&probe.record, kgo.ErrMaxBuffered)
 				}
-				requireProduceDeltas(t, m, before, [3]int{}, [3]int{})
+				requireProduceDeltas(t, h.monitor, h.before, [3]int{}, [3]int{})
 			})
 		}
 	}

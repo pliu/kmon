@@ -21,10 +21,15 @@ const (
 	probePending probeOutcome = iota
 	probeSucceeded
 	probeFailed
+	probeAbandoned
 )
 
 type probeAttempt struct {
-	target int
+	target   int
+	deadline time.Time
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopHook func() bool
 
 	// Protected by Monitor.mu. Deciding delivery and returning capacity
 	// are separate operations on this specific attempt.
@@ -50,6 +55,12 @@ func (m *Monitor) startPublishing(parent context.Context) func() {
 	return func() {
 		m.mu.Lock()
 		m.stopping = true
+		now := m.clock.now()
+		for _, pub := range m.publishers {
+			for attempt := range pub.pending {
+				m.checkProbeLocked(attempt, now)
+			}
+		}
 		m.mu.Unlock()
 		cancel()
 		m.work.Wait()
@@ -90,18 +101,28 @@ func (m *Monitor) publishProbe(ctx context.Context, partition int) {
 	}
 
 	pub := &m.publishers[partition]
-	if len(pub.pending) < m.probePolicy.partitionLimit {
-		attempt := &probeAttempt{target: partition}
-		pub.pending[attempt] = struct{}{}
-		select {
-		case pub.queue <- attempt:
-			return
-		default:
-			m.releaseLocked(attempt)
-		}
+	if len(pub.pending) >= m.probePolicy.partitionLimit {
+		m.recordProduceFailure(partition)
+		return
 	}
 
-	m.recordProduceFailure(partition)
+	attempt := &probeAttempt{target: partition, deadline: m.clock.now().Add(probeDeliveryBudget)}
+	pub.pending[attempt] = struct{}{}
+	// The hook may start immediately if the parent was just cancelled.
+	// Admission and shutdown share mu, so Add always precedes Wait.
+	m.work.Add(1)
+	attempt.ctx, attempt.cancel, attempt.stopHook = m.clock.schedule(m.parent, attempt.deadline, func() {
+		defer m.work.Done()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.checkProbeLocked(attempt, m.clock.now())
+	})
+	select {
+	case pub.queue <- attempt:
+	default:
+		m.finishProbeLocked(attempt, probeFailed, m.clock.now())
+		m.releaseLocked(attempt)
+	}
 }
 
 func (m *Monitor) publishLoop(ctx context.Context, queue <-chan *probeAttempt) {
@@ -114,27 +135,29 @@ func (m *Monitor) publishLoop(ctx context.Context, queue <-chan *probeAttempt) {
 			if ctx.Err() != nil {
 				return
 			}
-			m.submitProbe(ctx, attempt)
+			m.submitProbe(attempt)
 		}
 	}
 }
 
-func (m *Monitor) submitProbe(ctx context.Context, attempt *probeAttempt) {
+func (m *Monitor) submitProbe(attempt *probeAttempt) {
 	record := &kgo.Record{
 		Topic:     m.producerTopic,
 		Partition: int32(attempt.target),
 		Key:       []byte(m.instanceUUID),
 	}
 	m.mu.Lock()
-	if m.stoppedLocked() {
+	now := m.clock.now()
+	if !m.checkProbeLocked(attempt, now) {
+		m.releaseLocked(attempt)
 		m.mu.Unlock()
 		return
 	}
-	attempt.sentAt = time.Now()
+	attempt.sentAt = now
 	m.mu.Unlock()
 
 	record.Value = strconv.AppendInt(nil, attempt.sentAt.UnixNano(), 10)
-	m.producerClient.Produce(ctx, record, func(_ *kgo.Record, err error) {
+	m.producerClient.Produce(attempt.ctx, record, func(_ *kgo.Record, err error) {
 		m.completeProbe(attempt, err)
 	})
 }
@@ -150,23 +173,53 @@ func (m *Monitor) completeProbe(attempt *probeAttempt, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.stoppedLocked() || attempt.released {
+	if m.stopping || attempt.released {
 		return
+	}
+	now := m.clock.now()
+	if m.checkProbeLocked(attempt, now) {
+		outcome := probeSucceeded
+		if err != nil {
+			outcome = probeFailed
+		}
+		m.finishProbeLocked(attempt, outcome, now)
 	}
 	m.releaseLocked(attempt)
-	if attempt.outcome != probePending {
-		return
-	}
-	if err != nil {
-		attempt.outcome = probeFailed
-		m.recordProduceFailure(attempt.target)
-		return
-	}
+}
 
-	attempt.outcome = probeSucceeded
-	p := m.measurementPartition(attempt.target)
-	m.producerAckStats[p].Add(time.Since(attempt.sentAt).Milliseconds())
-	ProduceMessageCount.WithLabelValues(m.partitionLabel(p)).Inc()
+// checkProbeLocked reports whether delivery can still succeed. Expiry takes
+// precedence over shutdown, even when the deadline notification is delayed.
+func (m *Monitor) checkProbeLocked(attempt *probeAttempt, now time.Time) bool {
+	if attempt.outcome != probePending {
+		return false
+	}
+	if !now.Before(attempt.deadline) {
+		m.finishProbeLocked(attempt, probeFailed, now)
+		return false
+	}
+	if m.stoppedLocked() {
+		m.finishProbeLocked(attempt, probeAbandoned, now)
+		return false
+	}
+	return true
+}
+
+func (m *Monitor) finishProbeLocked(attempt *probeAttempt, outcome probeOutcome, now time.Time) {
+	attempt.outcome = outcome
+	// A hook that has already started owns its own Done, including when
+	// it is the handler making this decision.
+	if attempt.stopHook() {
+		m.work.Done()
+	}
+	attempt.cancel()
+	switch outcome {
+	case probeFailed:
+		m.recordProduceFailure(attempt.target)
+	case probeSucceeded:
+		p := m.measurementPartition(attempt.target)
+		m.producerAckStats[p].Add(now.Sub(attempt.sentAt).Milliseconds())
+		ProduceMessageCount.WithLabelValues(m.partitionLabel(p)).Inc()
+	}
 }
 
 func (m *Monitor) recordProduceFailure(target int) {

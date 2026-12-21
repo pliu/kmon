@@ -29,13 +29,24 @@ type Monitor struct {
 	producerAckStats map[int]*stats.Stats
 	sampleFrequency  time.Duration
 	isMirror         bool
-	warmupTimer      func(time.Duration) *time.Timer
+	clock            monitorClock
 
 	mu         sync.Mutex
 	parent     context.Context
 	stopping   bool
 	publishers []partitionPublisher
 	work       sync.WaitGroup
+}
+
+type monitorClock struct {
+	now         func() time.Time
+	warmupTimer func(time.Duration) *time.Timer
+	schedule    func(context.Context, time.Time, func()) (context.Context, context.CancelFunc, func() bool)
+}
+
+func scheduleDeadline(parent context.Context, deadline time.Time, notify func()) (context.Context, context.CancelFunc, func() bool) {
+	ctx, cancel := context.WithDeadline(parent, deadline)
+	return ctx, cancel, context.AfterFunc(ctx, notify)
 }
 
 func NewMonitorWithClients(producerClient clients.KgoClient, producerTopic string, consumerClient clients.KgoClient, instanceUUID string, partitions int, sampleFrequency time.Duration, statsWindow time.Duration, isMirror bool) *Monitor {
@@ -52,7 +63,7 @@ func newMonitorWithClients(producerClient clients.KgoClient, producerTopic strin
 		probePolicy:     newProbePolicy(partitions, capacity),
 		sampleFrequency: sampleFrequency,
 		isMirror:        isMirror,
-		warmupTimer:     time.NewTimer,
+		clock:           monitorClock{now: time.Now, warmupTimer: time.NewTimer, schedule: scheduleDeadline},
 	}
 	m.p2bStats = make(map[int]*stats.Stats)
 	m.b2cStats = make(map[int]*stats.Stats)
@@ -111,7 +122,7 @@ func (m *Monitor) Start(ctx context.Context) {
 	}
 
 	m.publishProbeBatch(ctx)
-	warmup := m.warmupTimer(3 * time.Second)
+	warmup := m.clock.warmupTimer(3 * time.Second)
 	defer warmup.Stop()
 	select {
 	case <-ctx.Done():
@@ -161,7 +172,7 @@ func (m *Monitor) consumeLoop(ctx context.Context) {
 				ConsumeMessageCount.WithLabelValues(m.partitionLabel(int(partition))).Inc()
 			})
 
-			now := time.Now()
+			now := m.clock.now()
 			fetches.EachRecord(func(record *kgo.Record) {
 				m.handleConsumedRecord(record, now)
 			})
