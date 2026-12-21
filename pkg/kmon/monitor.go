@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,6 +29,13 @@ type Monitor struct {
 	producerAckStats map[int]*stats.Stats
 	sampleFrequency  time.Duration
 	isMirror         bool
+	warmupTimer      func(time.Duration) *time.Timer
+
+	mu         sync.Mutex
+	parent     context.Context
+	stopping   bool
+	publishers []partitionPublisher
+	work       sync.WaitGroup
 }
 
 func NewMonitorWithClients(producerClient clients.KgoClient, producerTopic string, consumerClient clients.KgoClient, instanceUUID string, partitions int, sampleFrequency time.Duration, statsWindow time.Duration, isMirror bool) *Monitor {
@@ -44,6 +52,7 @@ func newMonitorWithClients(producerClient clients.KgoClient, producerTopic strin
 		probePolicy:     newProbePolicy(partitions, capacity),
 		sampleFrequency: sampleFrequency,
 		isMirror:        isMirror,
+		warmupTimer:     time.NewTimer,
 	}
 	m.p2bStats = make(map[int]*stats.Stats)
 	m.b2cStats = make(map[int]*stats.Stats)
@@ -94,20 +103,37 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 }
 
 func (m *Monitor) Start(ctx context.Context) {
-	defer m.producerClient.Close()
-	if m.consumerClient != m.producerClient {
-		defer m.consumerClient.Close()
-	}
 	log.Info().Msgf("Starting monitor instance %s", m.instanceUUID)
+	stop := m.startPublishing(ctx)
+	defer stop()
+	if ctx.Err() != nil {
+		return
+	}
 
-	m.warmup(ctx)
+	m.publishProbeBatch(ctx)
+	warmup := m.warmupTimer(3 * time.Second)
+	defer warmup.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-warmup.C:
+	}
+	if ctx.Err() != nil {
+		return
+	}
 
-	go m.consumeLoop(ctx)
-	go m.updateQuantilesLoop(ctx)
+	m.work.Add(2)
+	go func() {
+		defer m.work.Done()
+		m.consumeLoop(ctx)
+	}()
+	go func() {
+		defer m.work.Done()
+		m.updateQuantilesLoop(ctx)
+	}()
 
 	ticker := time.NewTicker(m.sampleFrequency)
 	defer ticker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -117,43 +143,6 @@ func (m *Monitor) Start(ctx context.Context) {
 			m.publishProbeBatch(ctx)
 		}
 	}
-}
-
-func (m *Monitor) warmup(ctx context.Context) {
-	m.publishProbeBatch(ctx)
-	time.Sleep(3 * time.Second)
-}
-
-func (m *Monitor) publishProbeBatch(ctx context.Context) {
-	for partition := range m.partitions {
-		m.publishProbe(ctx, partition)
-	}
-}
-
-func (m *Monitor) publishProbe(ctx context.Context, partition int) {
-	sentAt := time.Now()
-	record := &kgo.Record{
-		Topic:     m.producerTopic,
-		Partition: int32(partition),
-		Key:       []byte(m.instanceUUID),
-		Value:     fmt.Appendf(nil, "%d", sentAt.UnixNano()),
-	}
-
-	m.producerClient.Produce(ctx, record, func(r *kgo.Record, err error) {
-		p := 0
-		if !m.isMirror {
-			p = int(r.Partition)
-		}
-		partitionLabel := m.partitionLabel(p)
-
-		if err != nil {
-			ProduceMessageFailureCount.WithLabelValues(partitionLabel).Inc()
-			return
-		}
-
-		m.producerAckStats[p].Add(time.Since(sentAt).Milliseconds())
-		ProduceMessageCount.WithLabelValues(partitionLabel).Inc()
-	})
 }
 
 func (m *Monitor) consumeLoop(ctx context.Context) {

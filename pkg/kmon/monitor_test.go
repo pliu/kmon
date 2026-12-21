@@ -18,14 +18,9 @@ import (
 // MockKgoClient is a mock implementation of the KgoClient interface
 type MockKgoClient struct {
 	clients.KgoClient
-	ProduceFunc func(context.Context, *kgo.Record, func(*kgo.Record, error))
 }
 
-func (m *MockKgoClient) Produce(ctx context.Context, r *kgo.Record, f func(*kgo.Record, error)) {
-	if m.ProduceFunc != nil {
-		m.ProduceFunc(ctx, r, f)
-	}
-}
+func (m *MockKgoClient) Produce(context.Context, *kgo.Record, func(*kgo.Record, error)) {}
 
 func (m *MockKgoClient) PollFetches(ctx context.Context) kgo.Fetches {
 	return kgo.Fetches{}
@@ -157,88 +152,34 @@ func TestHandleConsumedRecordMirrored(t *testing.T) {
 }
 
 func TestPublishProbeBatch(t *testing.T) {
-	// Track all produced records
-	var producedRecords []*kgo.Record
-
-	// Create mock client that captures all produced records
-	mockProducerClient := &MockKgoClient{
-		ProduceFunc: func(ctx context.Context, r *kgo.Record, f func(*kgo.Record, error)) {
-			producedRecords = append(producedRecords, r)
-			f(r, nil) // call the callback
-		},
-	}
-
-	// Create monitor with multiple partitions
-	partitions := 3
-	m := NewMonitorWithClients(mockProducerClient, "test-topic", nil, "test-uuid", partitions, time.Duration(1), time.Duration(5)*time.Minute, false)
-
-	// Call publishProbeBatch which should call publishProbe for each partition
-	ctx := context.Background()
-	m.publishProbeBatch(ctx)
-
-	// Verify that records were produced for each partition
-	require.Equal(t, partitions, len(producedRecords))
-
-	// Check that each partition has a corresponding record
-	expectedPartitions := make(map[int]bool)
-	for _, record := range producedRecords {
-		require.Equal(t, "test-topic", record.Topic)
-		require.Less(t, int(record.Partition), partitions)
-		require.Equal(t, "test-uuid", string(record.Key))
-		expectedPartitions[int(record.Partition)] = true
-
-		// Check the timestamp in the value
-		timestamp, err := strconv.ParseInt(string(record.Value), 10, 64)
-		require.NoError(t, err)
-		require.InDelta(t, time.Now().UnixNano(), timestamp, float64(time.Second))
-	}
-
-	// Ensure all partitions were covered
-	for p := range partitions {
-		require.True(t, expectedPartitions[p], "Partition %d should have been probed", p)
-		require.Equal(t, 1, m.producerAckStats[p].Len())
-	}
+	testHealthyBatches(t, false)
 }
 
 func TestPublishProbeBatchMirrored(t *testing.T) {
-	// Track all produced records
-	var producedRecords []*kgo.Record
+	testHealthyBatches(t, true)
+}
 
-	// Create mock client that captures all produced records
-	mockProducerClient := &MockKgoClient{
-		ProduceFunc: func(ctx context.Context, r *kgo.Record, f func(*kgo.Record, error)) {
-			producedRecords = append(producedRecords, r)
-			f(r, nil) // call the callback
-		},
+func testHealthyBatches(t *testing.T, mirror bool) {
+	client := newProbeClient()
+	m := NewMonitorWithClients(client, "test-topic", client, "test-uuid", 3, time.Second, 5*time.Minute, mirror)
+	before := readProduceCounts(t)
+	ctx, stop := startTestPublisher(t, m)
+
+	for round := 1; round <= 3; round++ {
+		m.publishProbeBatch(ctx)
+		records := client.takeProbes(t, 3)
+		for p := range 3 {
+			require.Contains(t, records, p)
+			record := records[p].record
+			require.Equal(t, "test-topic", record.Topic)
+			require.Equal(t, int32(p), record.Partition)
+			require.Equal(t, "test-uuid", string(record.Key))
+			timestamp, err := strconv.ParseInt(string(record.Value), 10, 64)
+			require.NoError(t, err)
+			require.InDelta(t, time.Now().UnixNano(), timestamp, float64(time.Second))
+		}
+		requireProduceDeltas(t, m, before, [3]int{round, round, round}, [3]int{})
 	}
-
-	// Create monitor with multiple partitions
-	partitions := 3
-	m := NewMonitorWithClients(mockProducerClient, "test-topic", nil, "test-uuid", partitions, time.Duration(1), time.Duration(5)*time.Minute, true)
-
-	// Call publishProbeBatch which should call publishProbe for each partition
-	ctx := context.Background()
-	m.publishProbeBatch(ctx)
-
-	// Verify that records were produced for each partition
-	require.Equal(t, partitions, len(producedRecords))
-
-	// Check that each partition has a corresponding record
-	expectedPartitions := make(map[int]bool)
-	for _, record := range producedRecords {
-		require.Equal(t, "test-topic", record.Topic)
-		require.Less(t, int(record.Partition), partitions)
-		require.Equal(t, "test-uuid", string(record.Key))
-		expectedPartitions[int(record.Partition)] = true
-
-		// Check the timestamp in the value
-		timestamp, err := strconv.ParseInt(string(record.Value), 10, 64)
-		require.NoError(t, err)
-		require.InDelta(t, time.Now().UnixNano(), timestamp, float64(time.Second))
-	}
-
-	// Ensure all partitions were covered
-	require.Equal(t, partitions, len(expectedPartitions))
-	require.Equal(t, 1, len(m.producerAckStats))
-	require.Equal(t, 3, m.producerAckStats[0].Len())
+	stop()
+	client.requireClosed(t, [3]int{3, 3, 3})
 }
