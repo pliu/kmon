@@ -3,6 +3,7 @@ package kmon
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -31,11 +32,12 @@ type Monitor struct {
 	isMirror         bool
 	clock            monitorClock
 
-	mu         sync.Mutex
-	parent     context.Context
-	stopping   bool
-	publishers []partitionPublisher
-	work       sync.WaitGroup
+	mu           sync.Mutex
+	parent       context.Context
+	stopping     bool
+	publishers   []partitionPublisher
+	measurements []probeMeasurements
+	work         sync.WaitGroup
 }
 
 type monitorClock struct {
@@ -69,18 +71,19 @@ func newMonitorWithClients(producerClient clients.KgoClient, producerTopic strin
 	m.b2cStats = make(map[int]*stats.Stats)
 	m.e2eStats = make(map[int]*stats.Stats)
 	m.producerAckStats = make(map[int]*stats.Stats)
+	count, historyLimit := partitions, failedProbesPerPartition
 	if m.isMirror {
-		m.p2bStats[0] = stats.NewStats(statsWindow)
-		m.b2cStats[0] = stats.NewStats(statsWindow)
-		m.e2eStats[0] = stats.NewStats(statsWindow)
-		m.producerAckStats[0] = stats.NewStats(statsWindow)
-	} else {
-		for p := range m.partitions {
-			m.p2bStats[p] = stats.NewStats(statsWindow)
-			m.b2cStats[p] = stats.NewStats(statsWindow)
-			m.e2eStats[p] = stats.NewStats(statsWindow)
-			m.producerAckStats[p] = stats.NewStats(statsWindow)
-		}
+		count, historyLimit = 1, failedProbesPerPartition*partitions
+	}
+	m.measurements = make([]probeMeasurements, count)
+	for p := range m.measurements {
+		m.measurements[p].minTimestamp = math.MinInt64
+		m.measurements[p].active = make(map[int64]*probeAttempt)
+		m.measurements[p].failed.limit = historyLimit
+		m.p2bStats[p] = stats.NewStats(statsWindow)
+		m.b2cStats[p] = stats.NewStats(statsWindow)
+		m.e2eStats[p] = stats.NewStats(statsWindow)
+		m.producerAckStats[p] = stats.NewStats(statsWindow)
 	}
 	return m
 }
@@ -191,19 +194,28 @@ func (m *Monitor) handleConsumedRecord(record *kgo.Record, consumeTime time.Time
 		// TODO: Log, metric?
 		return
 	}
-	sentAt := time.Unix(0, timestamp)
-
-	partition := 0
-	if !m.isMirror {
-		partition = int(record.Partition)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stoppedLocked() {
+		return
 	}
-	partitionLabel := m.partitionLabel(partition)
-
-	m.b2cStats[partition].Add(consumeTime.Sub(record.Timestamp).Milliseconds())
-	m.e2eStats[partition].Add(consumeTime.Sub(sentAt).Milliseconds())
-	m.p2bStats[partition].Add(record.Timestamp.Sub(sentAt).Milliseconds())
-
-	ConsumeMessageCount.WithLabelValues(partitionLabel).Inc()
+	p := m.measurementPartition(int(record.Partition))
+	state := &m.measurements[p]
+	attempt := state.active[timestamp]
+	if attempt != nil && !m.checkProbeLocked(attempt, m.clock.now()) {
+		return
+	}
+	if state.failed.excludes(timestamp) {
+		return
+	}
+	obs := fetchObservation{broker: record.Timestamp, consume: consumeTime}
+	if attempt != nil {
+		if attempt.held == nil {
+			attempt.held = &obs
+		}
+		return
+	}
+	m.recordObservation(p, timestamp, obs)
 }
 
 func (m *Monitor) partitionLabel(partition int) string {

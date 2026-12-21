@@ -35,6 +35,7 @@ type probeClient struct {
 	mode       [3]submissionMode
 	probes     chan capturedProbe
 	polling    chan struct{}
+	fetches    chan kgo.Fetches
 	callbackMu sync.Mutex
 
 	mu            sync.Mutex
@@ -104,8 +105,12 @@ func (c *probeClient) PollFetches(ctx context.Context) kgo.Fetches {
 	case <-ctx.Done():
 		return nil
 	}
-	<-ctx.Done()
-	return nil
+	select {
+	case batch := <-c.fetches:
+		return batch
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 func (c *probeClient) leaveCall() {
@@ -187,18 +192,20 @@ type produceCounts struct {
 	failure [3]int
 }
 
+func readCounter(t *testing.T, counter prometheus.Counter) int {
+	t.Helper()
+	var metric dto.Metric
+	require.NoError(t, counter.Write(&metric))
+	return int(metric.GetCounter().GetValue())
+}
+
 func readProduceCounts(t *testing.T) produceCounts {
 	t.Helper()
-	read := func(counter prometheus.Counter) int {
-		var metric dto.Metric
-		require.NoError(t, counter.Write(&metric))
-		return int(metric.GetCounter().GetValue())
-	}
 	var counts produceCounts
 	for p := range 3 {
 		label := strconv.Itoa(p)
-		counts.success[p] = read(ProduceMessageCount.WithLabelValues(label))
-		counts.failure[p] = read(ProduceMessageFailureCount.WithLabelValues(label))
+		counts.success[p] = readCounter(t, ProduceMessageCount.WithLabelValues(label))
+		counts.failure[p] = readCounter(t, ProduceMessageFailureCount.WithLabelValues(label))
 	}
 	return counts
 }

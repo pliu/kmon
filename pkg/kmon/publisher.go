@@ -33,9 +33,11 @@ type probeAttempt struct {
 
 	// Protected by Monitor.mu. Deciding delivery and returning capacity
 	// are separate operations on this specific attempt.
-	sentAt   time.Time
-	outcome  probeOutcome
-	released bool
+	sentAt    time.Time
+	timestamp int64
+	held      *fetchObservation
+	outcome   probeOutcome
+	released  bool
 }
 
 // startPublishing is called once by the owner, before the first batch.
@@ -72,6 +74,7 @@ func (m *Monitor) startPublishing(parent context.Context) func() {
 
 		m.mu.Lock()
 		m.publishers = nil
+		m.measurements = nil
 		m.parent = nil
 		m.mu.Unlock()
 	}
@@ -80,7 +83,7 @@ func (m *Monitor) startPublishing(parent context.Context) func() {
 // The parent can already be cancelled when a callback runs, before
 // the sampling loop has entered teardown.
 func (m *Monitor) stoppedLocked() bool {
-	return m.stopping || m.parent.Err() != nil
+	return m.stopping || (m.parent != nil && m.parent.Err() != nil)
 }
 
 func (m *Monitor) publishProbeBatch(ctx context.Context) {
@@ -153,10 +156,10 @@ func (m *Monitor) submitProbe(attempt *probeAttempt) {
 		m.mu.Unlock()
 		return
 	}
-	attempt.sentAt = now
+	m.measurements[m.measurementPartition(attempt.target)].register(attempt, now)
 	m.mu.Unlock()
 
-	record.Value = strconv.AppendInt(nil, attempt.sentAt.UnixNano(), 10)
+	record.Value = strconv.AppendInt(nil, attempt.timestamp, 10)
 	m.producerClient.Produce(attempt.ctx, record, func(_ *kgo.Record, err error) {
 		m.completeProbe(attempt, err)
 	})
@@ -183,6 +186,13 @@ func (m *Monitor) completeProbe(attempt *probeAttempt, err error) {
 			outcome = probeFailed
 		}
 		m.finishProbeLocked(attempt, outcome, now)
+	}
+	// Only a submitted probe reaches this callback. Until then an expired
+	// probe stays in the active lookup along with its physical reservation.
+	state := &m.measurements[m.measurementPartition(attempt.target)]
+	delete(state.active, attempt.timestamp)
+	if attempt.outcome == probeFailed {
+		state.failed.add(attempt.timestamp)
 	}
 	m.releaseLocked(attempt)
 }
@@ -219,7 +229,11 @@ func (m *Monitor) finishProbeLocked(attempt *probeAttempt, outcome probeOutcome,
 		p := m.measurementPartition(attempt.target)
 		m.producerAckStats[p].Add(now.Sub(attempt.sentAt).Milliseconds())
 		ProduceMessageCount.WithLabelValues(m.partitionLabel(p)).Inc()
+		if attempt.held != nil {
+			m.recordObservation(p, attempt.timestamp, *attempt.held)
+		}
 	}
+	attempt.held = nil
 }
 
 func (m *Monitor) recordProduceFailure(target int) {
