@@ -91,24 +91,16 @@ func TestProbeMeasurements(t *testing.T) {
 
 func testHealthyMeasurements(t *testing.T, mirror bool) {
 	client := newProbeClient()
-	client.mode = [3]submissionMode{holdCallback, holdCallback, holdCallback}
-	client.fetches = make(chan kgo.Fetches, 1)
 	m := NewMonitorWithClients(client, "topic", client, "id", 3, time.Second, 5*time.Minute, mirror)
 	clock := useManualClock(m)
 	before := readMeasurementCounts(t)
-	ctx, _ := startTestPublisher(t, m)
-	m.work.Add(1)
-	go func() {
-		defer m.work.Done()
-		m.consumeLoop(ctx)
-	}()
-	await(t, client.polling)
+	ctx := client.startTestConsumer(t, m)
 	for round := 1; round <= 3; round++ {
 		sent := clock.read()
 		m.publishProbeBatch(ctx)
 		probes := client.takeProbes(t, 3)
 		clock.advance(t, 2500*time.Microsecond)
-		var partitions []kgo.FetchPartition
+		records := make([]*kgo.Record, 3)
 		for p := range 3 {
 			probe := probes[p]
 			require.Equal(t, "topic", probe.record.Topic)
@@ -124,11 +116,10 @@ func testHealthyMeasurements(t *testing.T, mirror bool) {
 			if mirror {
 				record.Partition = (record.Partition + 1) % 3
 			}
-			partitions = append(partitions, kgo.FetchPartition{Partition: record.Partition, Records: []*kgo.Record{&record}})
+			records[p] = &record
 		}
 		clock.advance(t, 5*time.Millisecond)
-		client.fetches <- kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: "topic", Partitions: partitions}}}}
-		await(t, client.polling) // Next poll means the whole batch has been processed.
+		client.deliver(t, "topic", records)
 		all := [3]int{round, round, round}
 		before.check(t, m, all, [3]int{}, all)
 		for p := range m.measurements {

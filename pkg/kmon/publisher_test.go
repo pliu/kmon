@@ -187,6 +187,32 @@ func startTestPublisher(t *testing.T, m *Monitor) (context.Context, func()) {
 	return ctx, cleanup
 }
 
+// Skip Start's warmup and tickers. The publisher's cleanup cancels the
+// shared context and joins both the workers and the consumer.
+func (c *probeClient) startTestConsumer(t *testing.T, m *Monitor) context.Context {
+	t.Helper()
+	c.mode = [3]submissionMode{holdCallback, holdCallback, holdCallback}
+	c.fetches = make(chan kgo.Fetches, 1)
+	ctx, _ := startTestPublisher(t, m)
+	m.work.Add(1)
+	go func() {
+		defer m.work.Done()
+		m.consumeLoop(ctx)
+	}()
+	await(t, c.polling)
+	return ctx
+}
+
+func (c *probeClient) deliver(t *testing.T, topic string, records []*kgo.Record) {
+	t.Helper()
+	partitions := make([]kgo.FetchPartition, len(records))
+	for i, record := range records {
+		partitions[i] = kgo.FetchPartition{Partition: record.Partition, Records: []*kgo.Record{record}}
+	}
+	c.fetches <- kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: topic, Partitions: partitions}}}}
+	await(t, c.polling) // The next poll follows processing of the entire batch.
+}
+
 type produceCounts struct {
 	success [3]int
 	failure [3]int
