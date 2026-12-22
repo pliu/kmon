@@ -6,10 +6,12 @@ A Kafka monitoring tool written in Go to provide insights into Kafka cluster per
 
 Reserve `producerMonitoringTopic` exclusively for kmon. **Initial provisioning can delete an existing topic**, even if its size is correct. The manager creates one single-replica partition per broker with `min.insync.replicas=1`, `LogAppendTime` and 30-minute retention. Each monitor has a fixed partition count and a unique UUID used as its probe key. Kafka assigns a separate topic ID to the log behind the name.
 
+On each create, kmon assigns partitions starting at zero in ascending numeric order of broker ID. For broker IDs 11, 2 and 7, partitions 0, 1 and 2 have sole replicas on brokers 2, 7 and 11 respectively. The first creation after an upgrade can differ from an older layout. The rule applies automatically to future creates. No manual recreation is needed.
+
 Once running, kmon checks the producer topic ID, partition count and broker membership every 60 minutes by default (`topicReconciliationFrequencyMin`). In ordinary mode a fetch reporting `UNKNOWN_TOPIC_ID` triggers an early identity check. Scheduled checks still detect a replacement if no fetch error surfaces.
 
 - After confirming absence, the manager recreates the topic with managed settings. A failed metadata request alone cannot establish absence.
-- If the ID changes while the partition count remains correct and the broker set stays the same, kmon adopts the replacement in place, preserving its records and settings. A confirmed wrong count or broker membership change can trigger deletion and reprovisioning.
+- If the ID changes while the partition count remains correct and the broker set stays the same, kmon adopts the replacement in place, preserving its records, settings and replica placement. Placement alone never triggers a repair or monitor replacement. A confirmed wrong count or broker membership change can trigger deletion and reprovisioning.
 - Rechecking the same state keeps the monitor UUID. When a monitor stops or the manager withdraws it after confirming a change, kmon immediately clears that monitor's latency gauges, including those for removed partitions. They stay absent throughout repair.
 - A replacement starts with a fresh monitor UUID and empty latency windows. Each new monitor sends an initial batch and warms up for **three seconds** before polling, periodic sampling and quantile refreshes begin. Probes sent during warmup contribute producer results only. Their buffered records are excluded from consume counts and latency windows so the wait does not inflate Kafka latency. Defaults are 100 ms between batches and a 60-second statistics window.
 
@@ -42,7 +44,9 @@ For an already running monitor with stable topology, reachable partitions can co
 - On healthy peers such as partitions 0 and 2, both `kmon_produce_message_count` and `kmon_consume_message_count` keep increasing.
 - When partition 1 recovers, its produce and consume counts start increasing again. Its failure count levels off once failures stop. Each expired quantile pair returns on the first refresh with a fresh sample for that family.
 
-Check `kmon_consume_message_failure_count` rates alongside those changes. Overload and ordinary producer errors can also raise produce failures. Check the current Kafka topic assignment before identifying the broker because partition numbers can map to different brokers after reconciliation. Mirror mode combines all sources under `partition="0"`, so it cannot isolate a stalled source.
+Check `kmon_consume_message_failure_count` rates alongside those changes. Overload and ordinary producer errors can also raise produce failures.
+
+In ordinary mode, you can compare a partition's latency history for the same broker across topics kmon creates under the numeric ordering rule with identical broker IDs. Adding, removing or substituting IDs can change the mapping even if the broker count stays the same. External placement, reassignment or adoption can also change it with the same IDs. Check Kafka's actual partition assignments for the periods you compare before attributing history to a broker. Mirror mode combines all sources under `partition="0"`, so it cannot isolate a stalled source.
 
 ### How capacity and recovery work
 

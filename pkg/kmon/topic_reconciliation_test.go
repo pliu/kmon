@@ -220,6 +220,9 @@ func testTopicRepairs(t *testing.T) {
 		s.see(c, 1)
 		require.NoError(t, s.pass(t, ctx))
 		require.Equal(t, []string{"withdraw", "create", "install 2", "withdraw", "create", "install 2", "withdraw", "install 2"}, s.events)
+		require.Len(t, s.requests, 2)
+		requireManagedCreate(t, s.requests[0], 0, 1)
+		requireManagedCreate(t, s.requests[1], 0, 1)
 		require.Equal(t, idC, s.tm.applied.id)
 	})
 
@@ -388,6 +391,29 @@ func testTopicRepairs(t *testing.T) {
 		s.see(c, 1)
 		require.NoError(t, s.pass(t, ctx))
 		require.Equal(t, idC, s.tm.applied.id)
+		require.Equal(t, []string{"withdraw", "install 2"}, s.events)
+		require.Empty(t, s.requests)
+	})
+
+	t.Run("adopt compatible replacement with reversed replica placement", func(t *testing.T) {
+		s := running(t, a)
+		td := visibleTopic(idB, 2)
+		for i, p := range td.Partitions {
+			p.Leader = 1 - i
+			p.Replicas = []int32{p.Leader}
+			td.Partitions[i] = p
+		}
+		replacement := namedRead(td)
+		s.see(replacement, 5)
+		require.NoError(t, s.pass(t, ctx))
+		require.Equal(t, []string{"withdraw", "install 2"}, s.events)
+		require.Equal(t, topicObservation{present: true, id: idB, partitions: 2}, s.tm.applied)
+		require.Nil(t, s.tm.pending)
+		require.Empty(t, s.requests)
+
+		s.brokers[0], s.brokers[1] = s.brokers[1], s.brokers[0]
+		s.see(replacement, 1)
+		require.NoError(t, s.pass(t, ctx))
 		require.Equal(t, []string{"withdraw", "install 2"}, s.events)
 		require.Empty(t, s.requests)
 	})
@@ -670,6 +696,7 @@ func testTopicRepairs(t *testing.T) {
 		s.see(b, 5)
 		require.NoError(t, s.pass(t, ctx))
 		require.Equal(t, []string{"withdraw", "create", "delete", "create", "install 2"}, s.events)
+		requireManagedCreate(t, s.requests[0], 0, 1)
 		requireDeleteID(t, s.requests[1], idC)
 		requireManagedCreate(t, s.requests[2], 0, 1)
 		require.Equal(t, idB, s.tm.applied.id)
@@ -778,6 +805,9 @@ func testTopicRepairs(t *testing.T) {
 		s.see(b, 5)
 		require.NoError(t, s.pass(t, ctx))
 		require.Equal(t, []string{"withdraw", "create", "create", "install 2"}, s.events)
+		require.Len(t, s.requests, 2)
+		requireManagedCreate(t, s.requests[0], 0, 1)
+		requireManagedCreate(t, s.requests[1], 0, 1)
 		require.Equal(t, idB, s.tm.applied.id)
 	})
 

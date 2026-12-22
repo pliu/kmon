@@ -3,6 +3,7 @@ package kmon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -91,6 +92,59 @@ func TestTopicManagerCancellation(t *testing.T) {
 		await(t, ctx.entered)
 		cancel()
 		require.ErrorIs(t, await(t, result), context.Canceled)
+	})
+}
+
+func TestPartitionAssignment(t *testing.T) {
+	want := []kmsg.CreateTopicsRequestTopicReplicaAssignment{
+		{Partition: 0, Replicas: []int32{2}},
+		{Partition: 1, Replicas: []int32{7}},
+		{Partition: 2, Replicas: []int32{11}},
+	}
+	var first []kmsg.CreateTopicsRequestTopicReplicaAssignment
+	for _, order := range [][]int32{
+		{11, 2, 7}, {11, 7, 2}, {2, 11, 7},
+		{2, 7, 11}, {7, 11, 2}, {7, 2, 11},
+	} {
+		t.Run(fmt.Sprint(order), func(t *testing.T) {
+			s := newTopicScript()
+			brokers := set.NewSet[int32]()
+			for _, id := range order {
+				brokers.Add(id)
+			}
+			require.Equal(t, want, s.tm.generatePartitionAssignment(brokers))
+			require.ElementsMatch(t, order, brokers.Items())
+
+			for range 2 {
+				require.NoError(t, s.tm.createTopic(context.Background(), brokers))
+				require.ElementsMatch(t, order, brokers.Items())
+			}
+			require.Len(t, s.requests, 2)
+			for _, req := range s.requests {
+				requireManagedCreate(t, req, 2, 7, 11)
+				got := req.(*kmsg.CreateTopicsRequest).Topics[0].ReplicaAssignment
+				if first == nil {
+					require.Equal(t, want, got)
+					first = got
+				} else {
+					require.Equal(t, first, got)
+				}
+			}
+		})
+	}
+
+	t.Run("empty set", func(t *testing.T) {
+		tm := newTopicScript().tm
+		require.Equal(t, []kmsg.CreateTopicsRequestTopicReplicaAssignment{}, tm.generatePartitionAssignment(set.NewSet[int32]()))
+	})
+
+	t.Run("broker zero", func(t *testing.T) {
+		tm := newTopicScript().tm
+		brokers := set.NewSet[int32]()
+		brokers.Add(0)
+		require.Equal(t, []kmsg.CreateTopicsRequestTopicReplicaAssignment{
+			{Partition: 0, Replicas: []int32{0}},
+		}, tm.generatePartitionAssignment(brokers))
 	})
 }
 
