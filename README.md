@@ -15,7 +15,9 @@ For an already running monitor with stable topology, reachable partitions can co
 - On healthy peers such as partitions 0 and 2, both `kmon_produce_message_count` and `kmon_consume_message_count` keep increasing.
 - When partition 1 recovers, its produce and consume counts start increasing again. Its failure count levels off once failures stop. Old latency quantile gauges can retain their last value when the window empties.
 
-Overload and producer errors also increase the failure counter. Fetch errors can increment the consume count, so check it alongside acknowledgements and latency samples. Check the current topic assignment to identify the broker because partition numbers can map to different brokers after reconciliation. Mirror mode aggregates all partitions under `partition="0"`, so these metrics cannot isolate the stalled source there.
+Compare the rate of `kmon_consume_message_count` (eligible observations of this monitor's probes) with `kmon_consume_message_failure_count` (each Kafka fetch error, including repeats). A single poll can report errors and deliver healthy records. Only eligible records add consume successes and latency samples. In ordinary mode, fetch failures use the partition Kafka reports, including `partition="-1"` for a topic-level error.
+
+Overload and producer errors can also raise the produce failure count. Check the current topic assignment to identify the broker because partition numbers can map to different brokers after reconciliation. Mirror mode aggregates successes, failures and latency samples under `partition="0"`, so these metrics cannot isolate the stalled source there.
 
 ### How capacity and recovery work
 

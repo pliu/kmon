@@ -2,6 +2,7 @@ package kmon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -160,25 +161,29 @@ func (m *Monitor) Start(ctx context.Context) {
 }
 
 func (m *Monitor) consumeLoop(ctx context.Context) {
-	for {
+	for ctx.Err() == nil {
 		fetches := m.consumerClient.PollFetches(ctx)
-
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil || (fetches.IsClientClosed() && fetches.Empty()) {
 			return
-		default:
-			if fetches.IsClientClosed() {
+		}
+
+		now := m.clock.now()
+		terminal := false
+		fetches.EachError(func(_ string, partition int32, err error) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, kgo.ErrClientClosed) {
+				terminal = true
 				return
 			}
+			p := m.measurementPartition(int(partition))
+			ConsumeMessageFailureCount.WithLabelValues(m.partitionLabel(p)).Inc()
+		})
 
-			fetches.EachError(func(topic string, partition int32, err error) {
-				ConsumeMessageCount.WithLabelValues(m.partitionLabel(int(partition))).Inc()
-			})
-
-			now := m.clock.now()
-			fetches.EachRecord(func(record *kgo.Record) {
-				m.handleConsumedRecord(record, now)
-			})
+		// A terminal entry can accompany real errors and healthy records.
+		fetches.EachRecord(func(record *kgo.Record) {
+			m.handleConsumedRecord(record, now)
+		})
+		if terminal {
+			return
 		}
 	}
 }
@@ -200,6 +205,9 @@ func (m *Monitor) handleConsumedRecord(record *kgo.Record, consumeTime time.Time
 		return
 	}
 	p := m.measurementPartition(int(record.Partition))
+	if p < 0 || p >= len(m.measurements) {
+		return
+	}
 	state := &m.measurements[p]
 	attempt := state.active[timestamp]
 	if attempt != nil && !m.checkProbeLocked(attempt, m.clock.now()) {

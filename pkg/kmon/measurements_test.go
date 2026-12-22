@@ -34,10 +34,8 @@ func (before measurementCounts) check(t *testing.T, m *Monitor, produced, failed
 	if m.isMirror {
 		consumed = [3]int{consumed[0] + consumed[1] + consumed[2]}
 	}
-	after := readMeasurementCounts(t)
-	require.Equal(t, before.failure, after.failure)
+	before.checkConsumeDeltas(t, readMeasurementCounts(t), consumed, [3]int{})
 	for p, count := range consumed {
-		require.Equal(t, count, after.consume[p]-before.consume[p], "consumes on label %d", p)
 		if m.isMirror && p != 0 {
 			require.NotContains(t, m.p2bStats, p)
 			require.NotContains(t, m.b2cStats, p)
@@ -47,6 +45,14 @@ func (before measurementCounts) check(t *testing.T, m *Monitor, produced, failed
 		require.Equal(t, count, m.p2bStats[p].Len())
 		require.Equal(t, count, m.b2cStats[p].Len())
 		require.Equal(t, count, m.e2eStats[p].Len())
+	}
+}
+
+func (before measurementCounts) checkConsumeDeltas(t *testing.T, after measurementCounts, consumed, failures [3]int) {
+	t.Helper()
+	for p, count := range consumed {
+		require.Equal(t, count, after.consume[p]-before.consume[p], "consumes on label %d", p)
+		require.Equal(t, failures[p], after.failure[p]-before.failure[p], "consume failures on label %d", p)
 	}
 }
 

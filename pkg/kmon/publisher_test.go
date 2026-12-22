@@ -32,14 +32,17 @@ type capturedProbe struct {
 }
 
 type probeClient struct {
-	mode       [3]submissionMode
-	probes     chan capturedProbe
-	polling    chan struct{}
-	fetches    chan kgo.Fetches
-	callbackMu sync.Mutex
+	mode             [3]submissionMode
+	probes           chan capturedProbe
+	polling          chan struct{}
+	fetches          chan kgo.Fetches
+	consumerDone     chan struct{}
+	beforePollReturn func()
+	callbackMu       sync.Mutex
 
 	mu            sync.Mutex
 	calls         [3]int
+	polls         int
 	active        int
 	activeAtClose int
 	closes        int
@@ -48,8 +51,10 @@ type probeClient struct {
 
 func newProbeClient() *probeClient {
 	return &probeClient{
-		probes:  make(chan capturedProbe, 16),
-		polling: make(chan struct{}, 1),
+		probes:       make(chan capturedProbe, 16),
+		polling:      make(chan struct{}, 1),
+		fetches:      make(chan kgo.Fetches, 1),
+		consumerDone: make(chan struct{}),
 	}
 }
 
@@ -98,6 +103,7 @@ func (c *probeClient) Produce(ctx context.Context, r *kgo.Record, callback func(
 func (c *probeClient) PollFetches(ctx context.Context) kgo.Fetches {
 	c.mu.Lock()
 	c.active++
+	c.polls++
 	c.mu.Unlock()
 	defer c.leaveCall()
 	select {
@@ -107,6 +113,9 @@ func (c *probeClient) PollFetches(ctx context.Context) kgo.Fetches {
 	}
 	select {
 	case batch := <-c.fetches:
+		if c.beforePollReturn != nil {
+			c.beforePollReturn()
+		}
 		return batch
 	case <-ctx.Done():
 		return nil
@@ -192,15 +201,28 @@ func startTestPublisher(t *testing.T, m *Monitor) (context.Context, func()) {
 func (c *probeClient) startTestConsumer(t *testing.T, m *Monitor) context.Context {
 	t.Helper()
 	c.mode = [3]submissionMode{holdCallback, holdCallback, holdCallback}
-	c.fetches = make(chan kgo.Fetches, 1)
 	ctx, _ := startTestPublisher(t, m)
+	c.startConsumerLoop(m, ctx)
+	await(t, c.polling)
+	return ctx
+}
+
+func (c *probeClient) startConsumerLoop(m *Monitor, ctx context.Context) {
 	m.work.Add(1)
 	go func() {
 		defer m.work.Done()
+		defer close(c.consumerDone)
 		m.consumeLoop(ctx)
 	}()
-	await(t, c.polling)
-	return ctx
+}
+
+func (c *probeClient) sendFetches(t *testing.T, batch kgo.Fetches) {
+	t.Helper()
+	select {
+	case c.fetches <- batch:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "timed out sending fetches")
+	}
 }
 
 func (c *probeClient) deliver(t *testing.T, topic string, records []*kgo.Record) {
@@ -209,7 +231,7 @@ func (c *probeClient) deliver(t *testing.T, topic string, records []*kgo.Record)
 	for i, record := range records {
 		partitions[i] = kgo.FetchPartition{Partition: record.Partition, Records: []*kgo.Record{record}}
 	}
-	c.fetches <- kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: topic, Partitions: partitions}}}}
+	c.sendFetches(t, kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: topic, Partitions: partitions}}}})
 	await(t, c.polling) // The next poll follows processing of the entire batch.
 }
 
