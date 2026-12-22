@@ -2,65 +2,78 @@
 
 ## Responsibility
 
-Keep all five real Kafka cases enabled by `integration`. Use [the shared harness](integration-harness.md) to make each top-level case independently runnable, parallel-safe and bounded. Verify the running service repairs two distinct faults, both monitor modes generate latency samples, and the manager handles missing and incorrectly sized topics when invoked directly.
+Prove automatic recovery and continuing latency measurement with real Kafka clients. Keep the five original live tests and add three parallel, independently runnable cases. Use the [shared harness](integration-harness.md) for every case, including data clients and cleanup. Exercise a broker stall separately so it cannot invalidate healthy-cluster results.
 
 ## Interface
 
-Keep the existing test names, files and package `kmon`. Each case gets a separate generated topic and calls `t.Parallel()`. The states in a single row run in order.
+Use package `kmon` with the `integration` build constraint. Retain the original case files and names. Put the new KMon cases in a tagged `recovery_integration_test.go`. Each top-level live test calls `t.Parallel()` first and uses `testify/require`. Generate names from the following tokens.
 
-| Test | File | Required observations |
+| Case | Topic token(s) | Main evidence |
 | --- | --- | --- |
-| `TestKMonIntegration` | `kmon_integration_test.go` | Absent, managed three with samples, explicit deletion, restored three with new UUID, confirmed four, corrected three with another UUID and fresh samples |
-| `TestMonitorIntegration` | `monitor_integration_test.go` | Three partitions with replication factor three, four populated families at each of 0, 1 and 2 |
-| `TestMonitorIntegrationMirrored` | `monitor_integration_test.go` | Separate three-partition topic with replication factor three, four populated families at index 0 only |
-| `TestTopicManagerMaybeReconcileTopicNoTopic` | `topic_manager_integration_test.go` | Confirmed absent, direct reconciliation, three partitions |
-| `TestTopicManagerMaybeReconcileTopicIncorrectTopic` | `topic_manager_integration_test.go` | Confirmed one partition, direct reconciliation, three partitions |
+| `TestKMonIntegration` | `service` | Startup, explicit deletion, confirmed four, automatic correction back to three |
+| `TestMonitorIntegration` | `normal` | Replication factor three, all four families on three partitions |
+| `TestMonitorIntegrationMirrored` | `mirror` | Replication factor three, separate consumer, four families only at index zero |
+| `TestTopicManagerMaybeReconcileTopicNoTopic` | `missing` | Direct creation from confirmed absence |
+| `TestTopicManagerMaybeReconcileTopicIncorrectTopic` | `incorrect` | Direct correction of a confirmed one-partition topic |
+| `TestKMonDeletionRecovery` | `deletion` | Default interval, real stale error, new topic and monitor, sustained samples |
+| `TestKMonSameSizeReplacement` | `replacement` | Default interval, external replacement ID and seeded record survive, one new monitor |
+| `TestKMonMirrorDestinationRecovery` | `source`, `destination` | Independent destination recreation, original source and renewed consumption |
 
-The managed topic and direct manager outputs have replication factor one. The two standalone monitor cases exercise replication factor three. Preserve their average and percentile checks. Use one shared helper for the two monitor cases and one for the direct manager setup. Remove duplicate sleeps, pre-deletions of unused names, ignored waits and redundant unchecked teardown.
+The first five cases keep their existing purposes even where a newer case exercises a similar operation. The direct tests cover initial provisioning. The original service case exercises automatic topology correction after startup. The two new normal cases prove recovery without waiting for a scheduled tick.
 
 ## Interactions
 
-The service path uses a single `KMon.Start` for the entire case. The test supplies faults through its own admin. Only the manager creates the correct three-partition topic and launches replacement monitors.
-
 ```mermaid
 flowchart TD
-    A[Name absent] -->|initial reconcile| B[Three partitions and UUID A]
-    B -->|all samples then delete| C[Deletion accepted]
-    C -->|automatic recovery| D[Three partitions and UUID B]
-    D -->|isolate and recreate| E[Four partitions confirmed]
-    E -->|release to manager| F[Three partitions and UUID C]
-    F --> G[All samples from C]
+    A[Established monitor A and topic T1] --> D[External delete]
+    D -->|deletion case| M[Manager creates T2]
+    D -->|same-size case| E[Fixture creates and seeds T2]
+    M --> B[One monitor B]
+    E --> B
+    B --> S[All twelve counts positive]
+    S --> G[All twelve counts increase]
 ```
 
-The automatic deletion repair may finish between two observer polls. The checked delete acknowledgement, a different Kafka topic ID and a different monitor UUID bind recovery to that fault. For the four-partition fault the key evidence is **actual metadata showing four while the manager is still on the second monitor**. Neither a successful create request alone nor an eventual three-partition state proves that precondition.
+Run each fault from a fresh service and topic. The test controls its fault only. Recovery uses the real poll loop, manager, client construction, initial batch, warmup, sampling and callbacks. Never inject a synthetic stale error into a live test, call a replacement callback, force a wake, reset the ticker or manually reconcile to make a recovery pass.
 
 ## Behavior
 
-### Running service
+### Default-interval producer faults
 
-1. **Start from absence.** Use the case's producer seeds and topic, a 200 ms sample period, the default 60-second statistics window and the existing one-minute test configuration value. Preserve the JSON config path through `GetKMonConfigFromBytes`, encoding the dynamic values with `encoding/json` and checking both errors. Create `NewKMonFromConfig` with the case work context. Before launching it set only this manager's `reconciliationInterval` to three seconds. Start it once under the joined wrapper. Keep the real ticker, metadata checks, callbacks, clients, initial batch and warmup.
-2. **Establish startup.** Within the startup deadline require three ready partitions, a non-nil normal monitor with a nonempty UUID **A** and positive lengths in all 12 partition-family combinations. Record the successful topic ID **T1** and monitor pointer. Take a consistent observation by bracketing the metadata and statistics reads with the synchronized monitor loads.
-3. **Exercise an explicit deletion.** Delete that existing name through the fixture admin and require success. Start no competing creator and do not call either manager wait helper. Wait directly for the same name with three ready partitions, a new topic ID **T2** distinct from T1, and a new current monitor with UUID **B** distinct from A. Require a different pointer and the normal three-partition structure. An old three-partition metadata reply or a temporarily nil monitor is pending. Record B and T2. This intermediate stage requires a replacement, with no extra full warmup or sample gate before fault injection.
-4. **Prove the wrong topology.** Under the eight-second fault deadline, acquire `topicManager.reconcileMu` with the bounded polling helper and `TryLock`. Use a small scoped operation with deferred unlock on every exit, including failure. Recheck that B is current and the ready topic is T2. Delete it explicitly and require success. Recreate the **same name** with four partitions, replication factor one and `min.insync.replicas=1`. The controller can briefly retain the old name. Retry only that name conflict as specified by the harness. There is no need to sample the gap. Require a successful creation, then fresh metadata showing a distinct topic ID **T4**, exactly partitions 0 through 3 with one replica each, and B still current. Record the ID and layout. Fail if this was never observed. Never issue a test-side correction.
-5. **Observe automatic correction.** Release the guard before waiting. The next due pass sees the size mismatch on the three-broker cluster and performs the usual cancel, delete, recreate and start sequence. Within the final recovery deadline require three ready partitions, a topic ID distinct from the earlier IDs, a new monitor pointer and nonempty UUID **C** distinct from A and B. Require fresh acknowledgement, producer-to-broker, broker-to-consumer and end-to-end samples on each of the three partitions of **C**. Revalidate identity after sampling. Neither B's warmup acknowledgements nor A's still-populated statistics can satisfy this check.
-6. **Finish.** Log phase elapsed times with the observed topic IDs, partition counts and monitor UUIDs. Cancel, join and remove only the owned topic using fixture cleanup. No additional delay follows a successful observation.
+For both new normal cases leave `TopicReconciliationFrequencyMin` at zero and verify the resulting **60-minute** interval before launch. Keep the default 100 ms sampling, 60-second windows and three-second warmup. Start KMon once on the reserved absent topic. Require a ready managed layout of three partitions with one replica each, nonzero ID T1, current monitor A and all twelve positive counts. Establish growth before the fault to prove that A was consuming. Record the UUID, pointer, installation sequence and incident recorder position.
 
-The guard excludes an in-flight manager pass as well as future passes during the controlled mutation. A due tick can run as soon as it is released. This preserves the original delete-and-recreate fault without depending on the operation finishing between two ticks. Never hold the guard across the wait for B or C, the monitor join or final cleanup.
+* **Deletion only.** Delete the existing T1 using the independent admin and require success. Leave creation entirely to the manager. Do not wait for a transient sequence of missing reads. Require a stale-ID event on A for the managed name and a replacement T2 distinct from T1. Require a ready three-partition, single-replica managed layout.
+* **Same-size external recreation.** Under the eight-second mutation budget use the existing fault guard to exclude the manager only while deliberately constructing the replacement. Recheck T1 and A, delete T1 and immediately create the same name with three partitions, one replica per partition, `min.insync.replicas=1` and `LogAppendTime`. Check the create result and observe the exact nonzero new ID T2 distinct from T1 with all partitions ready. If the response provides an ID require equality. Using a fresh case producer with manual partitioning, synchronously send a uniquely identifiable foreign-key record to partition 0. Check the acknowledgement and save its partition, offset, key and value. Require A still current. Release the guard on every exit. Polling and event recording remain live throughout setup. Never wait for an incident or a repair under the guard.
 
-### Standalone normal and mirror monitors
+In **each** case require the first real `UNKNOWN_TOPIC_ID` for A and the exact name, even if it arrived during mutation. From its original **t0**, within **15 seconds**, require exactly one new installation B with a distinct pointer and nonempty UUID different from A. Observe B against T2 twice using the [growth predicate](integration-harness.md). First require all four counts positive at each of 0, 1 and 2. Then require each of the twelve counts to have increased on B. No partial vector, new UUID alone or populated A can satisfy this check. Require the same B through the final assertions and record t0, elapsed time to each vector, both vectors and both sets of identities.
 
-Create a unique topic per case with three partitions, **replication factor three** and default topic settings. Require creation success and ready metadata for all three partitions before constructing the monitor. Configure `NewMonitorFromConfig` for three physical partitions, 50 ms sampling and a ten-second statistics window. Start immediately with a cancellable context and the real three-second warmup.
+After the same-size recovery, verify T2 again and read the saved marker back with a **fresh** direct partition reader at the acknowledged offset. Set an explicit partition offset, avoid a consumer group and check poll errors, exact partition, offset and byte-for-byte key and value. An offset reset, a later probe or having acknowledged the seed earlier is insufficient. Verify T2 and B again after the read. Bound this independent persistence check by the remaining work deadline and an eight-second phase. Do not seed again. The scripted [manager tests](monitor-tests.md) separately drive repeated scheduled checks of B without waiting an hour.
 
-* In the normal case leave `ConsumerKafkaConfig` nil. Require normal mode with the producer also consuming the producer topic. Each of the four maps must have exactly keys 0, 1 and 2. Wait for all twelve positive lengths.
-* In the mirror case provide `ConsumerKafkaConfig` with the case seeds and set `ConsumerMonitoringTopic` to this same case's producer topic. Use distinct producer and consumer clients. This exercises mirror aggregation on one real cluster without an external replication service. Require mirror mode and exactly one entry at key zero in **each** of the four maps. Wait for all four positive lengths. Extra or missing keys fail the structure check.
+### Independent mirror destination
 
-For each expected measurement index require `e2eStats[index].Average()` to succeed and `Percentile` for 50 and 99 to succeed with two values. Retain sample count, mean, median and p99 diagnostics. Do not require the measured durations to be positive or prescribe exact live counts. Cancel and join at readiness, then clean up.
+1. Reserve two different names on the same isolated cluster. The fixture creates only the initial destination explicitly, with three partitions and replication factor three. Set consumer seeds and destination name separately. Run KMon at the default interval and defaults above. The manager creates the source with three single-replica partitions. Capture source ID S, destination ID D1, the mirror monitor pointer, UUID and producer identity.
+2. Supply a case-local relay with bounded clients. Read fresh acknowledged probes of that UUID from source partition 1, copy key and value unchanged and send to destination partition 2. Use direct partition reads from the unique source, manual destination partitioning, checked poll and delivery errors and fresh data clients after destination recreation. Forward each selected offset once. Start the first source reader at the beginning of its unique partition. Record the next offset after each successful copy. Keep copying new probes during readiness because the monitored consumer resets at end. Relay traffic is test-only. One isolated cluster suffices without an external replication service.
+3. Establish actual consumption on D1 with all four positive, growing counts at index zero alone. Stop admitting copies and finish any in-flight write, then join the first relay before deletion. Fail an ambiguous delivery. Record how many copies it successfully wrote and the last source offset. Delete **only** D1 and require success. Observe the actual stale-ID incident for the destination, check named absence and confirm that S and the source monitor remain unchanged. The manager must issue no destination writes. Require successful external recreation of the destination with the same layout and a distinct ID D2. Fail on a competing creator. A known name conflict while deletion propagates can be retried only while metadata still identifies D1 or absence.
+4. Restart the relay with a new destination producer. Consume beyond the recorded source offset and forward new local probes to D2. No other writer supplies mirror records. Within 15 seconds of the first destination stale ID on the healthy cluster require two growing vectors at zero, with the first consume-family counts exceeding the total number of pre-deletion relay writes. This rules out buffered D1 copies. All four maps must have exactly key zero throughout. Check D2 after progress, the same S, same producer and original UUID, and no extra monitor installation. The sequential fake tests verify exact Prometheus label deltas without interference from parallel cases.
+5. Stop and join both service and relay work before deleting either name. Check both absences. Relay workers use the work context and pass errors to the test goroutine. No background assertion or unbounded wait is allowed.
 
-### Direct topic manager
+### Original running service and four-to-three correction
 
-Construct a separate `NewTopicManagerFromConfig` per case. Supply non-nil no-op change and done callbacks as in the existing setup. Call `maybeReconcileTopic` synchronously once with a bounded context and require a nil error. Do not start a manager loop or any monitor. Keep the direct manager's admin open through its assertions and close it exactly once.
+Keep `TestKMonIntegration` in `kmon_integration_test.go`. Encode the dynamic configuration through `encoding/json` and parse it with `GetKMonConfigFromBytes`, checking both errors. Use 200 ms sampling, default statistics window and a one-minute configuration value. Before launch set **only this case's** manager interval to three seconds.
 
-* **NoTopic** starts with confirmed absence of its unique name. Make no preliminary delete or create call. After the direct pass require fresh metadata with exactly three ready partitions and one replica per partition.
-* **IncorrectTopic** creates its own topic with one partition and replication factor one. Check the result and observe exactly partition 0 before the direct pass. After the pass require a replacement topic with exactly three ready partitions and one replica each. This still tests the manager's first reconciliation. The running service case separately proves detection after the broker set is already established.
+1. From confirmed absence, run one KMon throughout. Require a ready three-partition managed topic, initial ID and monitor with all twelve positive lengths.
+2. Explicitly delete it and require success. Start no competing creator. Require a fresh topic ID, a new monitor pointer and UUID and the correct three-partition structure. This intermediate instance needs no additional sample gate.
+3. Under the bounded reconciliation guard revalidate this second instance and ID. Delete and externally recreate the same name with **four** partitions, replication factor one and `min.insync.replicas=1`. Check the write and confirm a third distinct Kafka ID with exactly partitions 0 through 3, ready leaders, one replica each and the second monitor still current. Record this observation before releasing the guard. A create response alone cannot prove the precondition.
+4. Leave correction entirely to the running manager. Require three ready single-replica partitions with an ID different from every earlier one, a new pointer and UUID distinct from both predecessors, and all four populated windows on each partition of the final monitor. Recheck identity. Log phase times, layouts, IDs and UUIDs. End promptly at readiness.
 
-Retain the manager's `getTopicNumPartitions` check in both cases after reconciliation, under the same deadline, requiring no error and a count of three. Use fixture cleanup for each name. Run all five cases together under the [acceptance procedure](../overview.md).
+### Original standalone and direct tests
+
+In `monitor_integration_test.go` keep the shared standalone helper. Create a unique three-partition topic with **replication factor three** and default settings for each case. Prove readiness first. Use `NewMonitorFromConfig` with three physical partitions, 50 ms sampling and a ten-second window. In normal mode require one shared client and all twelve positive lengths. In the original mirror case use the same owned name for both clients and distinct producer and consumer objects. Require all four positive lengths at zero only. Check client identity before concurrent renewal is possible. Register a fallback close for construction followed by a failed pre-start assertion and transfer ownership to Start on launch. For every expected index require successful end-to-end `Average` and `Percentile` at 50 and 99 with two results. Log counts, mean, median and p99. Do not require positive durations.
+
+In `topic_manager_integration_test.go` retain both direct cases. Start one from confirmed absence. For the other, explicitly create and verify one partition with one replica and record its ID. Construct one manager per case, register close and supply non-nil no-op callbacks. Call `maybeReconcileTopic` synchronously **once** under the direct budget. Require success, fresh metadata for three ready single-replica partitions and a changed ID for the incorrect case. Also require `getTopicNumPartitions` to return three without error under the same deadline. No manager loop or monitor is needed.
+
+### Single-broker stall outside parallel runs
+
+Use a dedicated isolated deployment under the verifier's control. Run this exercise separately from [the healthy timing and race protocol](../overview.md). Never pause a broker selected solely from an arbitrary seed override. On an owned three-broker Compose cluster run one normal kmon process with defaults, a fresh unique managed name and its own metrics port. Confirm initial absence before startup. Record the sole monitor start UUID, Kafka ID, actual partition assignments and two advancing success-counter snapshots. Choose one broker holding a single probe partition. Arrange unconditional restoration before stalling it.
+
+Pause that broker alone. With bounded polling, require an increase in produce failures for its partition and at least two observations of continuing produce and consume progress on **each** healthy peer while stalled. Allow the five-second delivery deadline to elapse and cap the stall at 25 seconds. End it on proof or failure. Restore the broker on every exit. Within 30 seconds require all partitions to progress again, the same topic ID and no monitor stop or additional start in the service log before intentional shutdown. Preserve logs and partition deltas. Stop the process, close clients, delete only the owned name and confirm absence and restored readiness. The deterministic outage test additionally checks exact per-family samples throughout the stall. This separate operation never introduces a skip or cluster-wide fault into the tagged suite.

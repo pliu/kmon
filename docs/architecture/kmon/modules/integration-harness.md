@@ -2,68 +2,71 @@
 
 ## Responsibility
 
-Give each of the [five live cases](integration-tests.md) exclusive ownership of its Kafka topic, clients, observations and cleanup. A slow broker must produce a bounded, informative failure. Run the cases concurrently without sharing mutable fixtures or accepting another monitor's progress.
+Provide isolated topics, client ownership, bounded observations and reliable cleanup for [every live case](integration-tests.md). Keep test work out of production timing and avoid shared metrics as readiness signals. Fail with the last useful evidence when Kafka or a monitor stops making progress.
 
 ## Interface
 
-Put common helpers in `pkg/kmon/integration_helpers_test.go` under `//go:build integration`, in package `kmon`. Retain that constraint on the three case files. Keep helper types private. Use the existing Go standard library, `google/uuid`, `testify/require`, `franz-go` v1.19.5 and `kadm` v1.16.1.
+Keep helpers private to package `kmon` under `//go:build integration` in `integration_helpers_test.go` and the tagged test files. Extend `integration_fixture_test.go` and the existing observation tests. Use the pinned dependencies and `testify/require` in the test goroutine.
 
 | Input or helper | Contract |
 | --- | --- |
-| `KMON_TEST_BROKERS` | Test-only comma-separated seed addresses. If unset, use the existing Compose seed `localhost:10000`. Trim entries. Require a nonempty host and decimal port from 1 through 65535 using host-port parsing, including bracketed IPv6. Fail on an explicitly empty value or invalid entry before creating clients. |
-| Case fixture | After `t.Parallel()`, allocate a fresh work context, cancel function, seeds, case-specific topic, independent admin, ownership flag and completion signal for any background start. Register `t.Cleanup` as resources are acquired. |
-| Topic name | Use `kmon-it-<case>-<uuid>` with a short case name and a fresh `uuid.NewString()` **per invocation**. Valid case tokens are `service`, `normal`, `mirror`, `missing` and `incorrect`. Log the exact name for diagnosis and cleanup verification. |
-| Topic observation | Take a context and exact topic. Return presence, topic ID, partition numbers, leaders, replica counts, topic and partition errors and request error. Represent unknown state separately from confirmed absence. |
-| Monitor observation | Take a specific `*Monitor`, expected mode and expected physical count. Return UUID, actual mode, count, map keys and lengths by family and index, including missing entries. Handle nil safely. |
-| Wait | Take a parent context, phase name, budget, expected outcome and synchronous observation function. Each observation returns its state and either success, a retryable mismatch or a terminal error. Return the successful observation or a detailed error to the test goroutine. |
+| `integrationBrokers` | Read `KMON_TEST_BROKERS` without changing it. Unset selects `localhost:10000`. Split on commas, trim, parse host and decimal port 1 through 65535. Keep bracketed IPv6 support and validation of whitespace and malformed host characters. An explicit empty or invalid entry fails before client creation. Never fall back on connection failure. |
+| `integrationTopic` | Generate `kmon-it-<case>-<uuid>` with a new `uuid.NewString()` for every name on every invocation. Log exact names. |
+| `integrationFixture` | One work context and cancel, seeds, independent admin, owner completion signals and last phase. Keep a name, ownership flag and last usable `kadm.TopicDetail` **per topic**. Give the mirror recovery case two such entries with a shared shutdown barrier. |
+| `integrationPhase` | Track an absolute deadline, phase start, target, last observation, last Kafka error and parent. Accept an explicit start and deadline for stale-ID recovery. Never start a new budget when changing observation steps. |
+| Topic observation | Return presence, ID, partition numbers, leaders, replicas and request, topic and partition errors. Validate the exact requested entry. Distinguish absence from unknown state. |
+| `observeMonitor` | From one pointer return UUID, mode, physical count, exact keys and all window lengths by family and index. Nil is pending. A malformed non-nil monitor is a failure. |
+| Service observation | Combine a guarded monitor snapshot with exact topic metadata, expected identity equality or exclusions and the required sample predicate. Allow an unchanged source ID and monitor in mirror recovery. |
+| Event recorder | A fixture-local, concurrency-safe recorder receives installation and incident observations. Install it on KMon before launch so each monitor inherits the incident observer before publication. Capture the time of the original poll, error, topic, UUID and physical partition, plus ordered installations with pointer and UUID. |
 
-Read the environment without changing it. Supply the same seed values to every client in the case, including the manager, external admin and both mirror clients. The mirror case alone uses one topic for its own source and destination. No fixed shared topics, registry resets, package-wide mutable state, hardcoded fallback on connection failure or test skips.
+Use events solely for observation. Keep callbacks short, copy immutable values and use a small lock or buffered signal with stored state. Never wait for the test goroutine, acquire `reconcileMu`, change recovery behavior or replace the production warning or wake. Do not attach hooks to a running monitor, change global logging, read an unprotected cancel function or inspect mutable manager fields during a pass.
 
 ## Interactions
 
 ### Setup and ownership
 
-1. Call `t.Parallel()` at the start of each top-level live test, before creating resources or starting a timeout. Leave the tests that depend on global counter deltas sequential. The Go test runner then completes those sequential tests before resuming the parallel cases.
-2. Give work a 60-second parent deadline. Create the fixture's general client and `kadm.NewClient` wrapper, checking construction. Use `BrokerMetadata` to verify three distinct broker IDs and a controller, then query the generated name with topic auto-creation disabled. Require confirmed initial absence. An existing name is a collision. Fail without deleting or adopting it.
-3. Before starting the manager or invoking its direct pass on the reserved absent name, mark the name as owned for cleanup. For explicit initial creations, register cleanup before requesting creation, mark ownership for a successful or possibly committed request, and disarm deletion on a definite initial `TopicAlreadyExists` collision. Keep ownership across the service case's deliberate deletions and recreations. A fixture never deletes by prefix or enumerates topics to select deletion targets.
-4. Use the fixture admin for external Kafka observations and mutations. Running monitors and managers own their own clients. Direct cases also exercise the manager's own count method synchronously. After successful construction, immediately arrange either a synchronous close for a direct manager or the joined background lifecycle below. Do not leave a failure path between obtaining a client and registering its owner.
-5. Run `Monitor.Start(ctx)` or `KMon.Start()` in a per-case wrapper. Close its done channel only after return and, for KMon, after joining **every** monitor through [the service wait group](service.md). Detect premature return during waits. Only the test goroutine calls `require` or fails the test. Use `t.Helper` for helper attribution.
+1. Call `t.Parallel()` at the top of each live test before allocating resources or starting deadlines. Sequential global-delta tests finish before parallel live work resumes. Set a **60-second** work deadline and register cleanup as resources are acquired.
+2. Use the same seeds for every client, including KMon, the external admin, relay and mirror clients. The fixture admin uses `kgo.RequestRetries(0)`. Verify three distinct nonnegative broker IDs and an elected controller via `BrokerMetadata`. Require confirmed initial absence of every reserved name with auto-creation off. A collision fails and remains unowned.
+3. Mark a reserved managed name owned immediately before launching KMon or invoking direct reconciliation. For initial fixture creations, arm ownership before the request to cover possibly committed writes. Disarm on a definite initial `TopicAlreadyExists`. Keep ownership across deliberate deletion and recreation of an owned topic. Never use a prefix as a deletion target.
+4. Retain one wrapper per case around `KMon.Start` or `Monitor.Start`. Signal return immediately and fail if it precedes requested shutdown. For KMon close the final done signal only after `Start` returns and `monitorWG.Wait` joins every launch. Arrange deterministic close for direct managers and every auxiliary producer or reader. Register ownership before any assertion can fail.
+5. Use the independent admin for fault operations and observations. For controlled recreations, `withFaultGuard` polls `TryLock` against the mutation deadline. Arrange deferred unlock before polling so cancellation after acquisition also releases it. Never hold the guard while waiting for recovery, shutting down or cleaning up.
 
-### Bounded observations
+### Deadlines and polling
 
-Poll immediately, then every **50 ms** while unmet using a timer or ticker selectable against cancellation. Stop timers on all exits. Keep a single absolute deadline per phase, including time inside requests and lock acquisition. Derive request contexts from that deadline. Never start a detached request on each tick, busy-loop, use fixed test sleeps or reset a deadline when a partial observation succeeds.
+Poll synchronously on entry, then every **50 ms** while unmet. Select on context, premature owner return and timer. Check again after observations and before accepting success. Stop timers and cancel child contexts. No detached request per tick, busy loops or fixed test sleeps. Bound each read-only metadata call by two seconds and the remaining phase deadline. Pass the remaining phase budget to direct manager calls and writes, including the Kafka request timeout via `SetTimeoutMillis`.
 
-| Operation | Upper bound |
+| Phase | Maximum budget |
 | --- | ---: |
-| Cluster and initial absence | 5 s |
-| Explicit creation or mutation and metadata confirmation, including fault isolation | 8 s per phase |
-| One direct `maybeReconcileTopic` pass and final metadata check | 12 s |
-| Startup or a recovery, including required samples | 15 s per phase |
-| Shutdown join, then fresh admin cleanup | 10 s each, independent of the work context |
+| Cluster readiness and initial absence | 5 s |
+| Explicit create, delete or guarded mutation including metadata proof | 8 s per phase |
+| Direct reconciliation and final metadata | 12 s |
+| Startup or original service recovery | 15 s per phase |
+| First stale-ID evidence | 15 s from initiating the fault |
+| Default-interval recovery including both sample observations | 15 s from the first stale-ID poll |
+| Shutdown join and then cleanup | Separate 10 s budgets independent of the work context |
 
-Cap phase deadlines by the parent. Use a child bound of at most two seconds per read-only metadata request. Cancel it after the call. Retry a child read timeout while the phase is live. Pass the remaining phase budget to writes and direct manager calls. The manager's running loop receives the fixture work context, so any failed assertion or phase timeout ends that work through cleanup. These limits bound failures. Success proceeds immediately. The performance target applies to the full binary, independently of the watchdogs.
+Cap work phases by the parent. Before fault injection record the starting monitor and recorder position. Define **t0** as the earliest live `kerr.UnknownTopicID` observation for that UUID and subscribed topic after fault initiation. Use monotonic time captured during batch handling. Fail if no such event arrives. The recovery deadline is **t0 + 15 seconds**, even if the controller acknowledgement, setup guard release, seed write, event delivery or observer's first read comes later. Check the stored time immediately after setup. A late start has only the remaining budget. Never restart this clock on retries, publication, first samples or partial progress.
 
-On timeout report test, phase, topic, elapsed time, target, context reason, last usable observation and most recent Kafka error. Keep the previous useful state if a final request times out. Include broker IDs or partition layout and topic ID, expected and observed UUIDs, any nil monitor or changed identity, and the four per-index sample counts where applicable. Distinguish missing entries from zero counts. During lock acquisition report whether reconciliation was still busy. Report the last completed stage for shutdown. If no observation completed, say so. For a direct call retain the pre-call metadata and returned error. Do not issue an unbounded last diagnostic request.
+Report test, phase, exact names, elapsed time, deadline, target, last usable observation, latest Kafka error and context reason. Include broker IDs, layout, expected and observed Kafka IDs, nil or changing pointers, UUIDs, event times, installation history and both complete count vectors when relevant. Retain useful state if a final request times out. Describe busy guard, direct pre-call state or last shutdown stage as applicable. Say when no observation completed. Never perform an unbounded diagnostic request.
 
 ## Behavior
 
-### Kafka success and failure
+### Metadata and mutations
 
-* Use fresh, exact-name `ListTopics(ctx, name)` reads. Check request error, named entry, `TopicDetail.Err` and each `PartitionDetail.Err` before interpreting counts. A named `kerr.UnknownTopicOrPartition` is absence. An omitted required response or a failed request is not proof of absence. A present topic on this cluster has a nonzero topic ID. For readiness require exactly the expected contiguous partitions starting at zero, nonnegative leaders and the expected replica count on **each** partition.
-* Retry pending propagation, stale IDs or counts, missing leaders, temporarily unknown topics while waiting for presence and retriable Kafka metadata errors within the deadline. Treat authorization, invalid configuration, malformed replies and other permanent errors as terminal. A missing cluster, incorrect broker count or missing samples must fail the case. Never convert a Kafka error into a successful partition count.
-* Prefer the pinned single-topic `CreateTopic` and `DeleteTopic` methods. They surface transport errors, missing responses and per-topic errors in the returned error. Check the result with operation and topic context. With any plural API verify the request, presence of the requested entry and its individual error. Do not discard a response-level error via an unchecked map lookup. An explicit deletion of a topic known to exist must succeed. Accept `UnknownTopicOrPartition` on idempotent cleanup. The manager keeps its own [reconciliation rules](service.md).
-* Avoid blindly retrying mutations. Only the owned four-partition recreation can retry `TopicAlreadyExists` during deletion propagation, under the same deadline and with reconciliation excluded. Require successful creation and subsequent metadata proof. A write timeout cannot prove either success or failure of the broker-side change. Report it and run cleanup.
+Use fresh single-name reads and check the request, named response, topic and all partition errors. Only named `kerr.UnknownTopicOrPartition` with no contradictory data confirms absence. Reject missing or malformed responses. Presence on the reference cluster requires nonzero topic ID, contiguous expected keys from zero, nonnegative leaders and expected replica count on every partition. A metadata read can miss a transient absence during automatic recreation. Use the checked delete acknowledgement plus the new ID for that fault.
 
-### Readiness belongs to one instance
+Retry propagation mismatches, missing leaders, child read timeouts, transient dial and retriable broker or Kafka errors within the deadline. Authorization, invalid configuration and malformed replies are terminal. Preserve a structural monitor failure even alongside a retriable metadata error. For mutations use checked single-topic `CreateTopic` and `DeleteTopic` results. With plural responses check request, exact entries and individual errors. An intentional deletion must succeed. Accept missing on idempotent cleanup. Retry only a definite `TopicAlreadyExists` during propagation after a deliberate deletion of an owned name. Require successful external creation and metadata proof. An ambiguous write fails the test and leaves cleanup armed.
 
-For each observation capture one monitor pointer. For KMon use `currentMonitor()`, inspect only that instance, then load again and require the same pointer before accepting. A nil pointer during replacement is pending. Never read the raw publishing field, compare only a UUID while sampling a different pointer, or combine partial successes across observations. Check the work context and completion signal before accepting.
+### Readiness and growth
 
-Each new instance owns initially empty `producerAckStats`, `p2bStats`, `b2cStats` and `e2eStats`. Validate exact map keys and non-nil values before calling `Len`. Normal mode requires keys 0, 1 and 2. Mirror mode requires just key 0. Both have three physical partitions. A non-nil monitor with the wrong immutable structure fails immediately.
+Bracket each KMon metadata and statistics observation with two `currentMonitor()` loads. Accept only the same non-nil pointer before and after. Snapshot the immutable map structure first, then read every `Stats.Len` under its own lock. Expect three physical partitions and four families named `producerAckStats`, `p2bStats`, `b2cStats` and `e2eStats`. Normal mode requires exactly 0, 1 and 2 in every map. Mirror requires exactly 0. Require nonempty UUID, intended mode and non-nil windows. Check client sharing before starting concurrent polling or through a synchronized snapshot.
 
-For sample readiness require **positive lengths in every family at every expected key in one pass**. A zero count is pending. Zero milliseconds is a valid value. A fresh UUID with its own populated maps proves fresh samples. Never use aggregate Prometheus values, old pointers, raw client activity or a warmup acknowledgement by itself. The intermediate replacement after explicit deletion needs identity and structure only.
+For ordinary readiness require positive lengths everywhere in one observation. Zero milliseconds is valid. The original service case's intermediate replacement needs only structure and identity. For growth, freeze the **first complete positive vector** of the intended recovered instance. Require a later complete vector with **every** entry strictly greater than its corresponding frozen value. Keep a fixed baseline until success. Require the same pointer, UUID, Kafka identities and expected structure for both. Reject a second installation, even if the observer missed it between polls. The 60-second window spans the measured recovery. No combining different instances, partial observations, process counters or old quantile values.
+
+Extend the tagged stub tests for multi-name ownership, deadlines anchored before setup completes, missing errors, stale or extra installations, unchanged one-family counts, mixed snapshots, malformed maps and wrong exact IDs. Retain seed, retry, collision, timeout, guard-release and cleanup-order coverage.
 
 ### Cleanup on every exit
 
-1. On success, timeout or `require` failure release any test-held reconciliation guard, cancel the case and wait for the registered done signal within the independent join budget. Direct calls are synchronous. Close the direct manager's admin once after the call. Never separately close clients owned by `Start`.
-2. Only after the writer stops, use a **fresh** bounded background-derived context and the still-open fixture admin to delete the exact owned name and confirm absence. Stop on the first confirmed absence. With writers stopped there is no test-driven recreation. A failed join is a test failure. Identify the potentially live owner and topic instead of racing a live reconciler with a destructive request.
-3. Always close the fixture admin last, including if setup, join or deletion failed. Preserve the original failure and report cleanup errors separately with `t.Errorf`. Do not let a fatal cleanup assertion skip remaining resource closes. A cleanup failure cannot yield a passing run.
+Release any test-held guard, cancel work and stop auxiliary senders and readers. Join all owners before deletion. Direct calls are synchronous and their admin closes exactly once. Never independently close clients owned by Start. On failed join report the potentially live names and owner and fail without racing it with deletion.
+
+Use a fresh bounded background context and the still-open fixture admin. Delete each exact owned name and stop its wait at the first confirmed absence. Attempt cleanup of both mirror names even if one fails. Log each confirmation. Close the fixture admin last, including on setup, join and delete failures. Preserve the original failure, aggregate cleanup errors and report with `t.Errorf` so one error cannot skip remaining closes. Any failed cleanup invalidates a run.
