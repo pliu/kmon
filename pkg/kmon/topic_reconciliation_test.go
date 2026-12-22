@@ -3,6 +3,7 @@ package kmon
 import (
 	"context"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -751,6 +752,7 @@ func testTopicRepairs(t *testing.T) {
 		{name: "cold authorization rejection", cold: true, failure: kerr.TopicAuthorizationFailed, retryDelete: true},
 		{name: "membership controller rejection", failure: kerr.NotController, retryDelete: true},
 		{name: "membership restored after rejection", failure: kerr.NotController, reverted: true},
+		{name: "connection lost after delete", cold: true, failure: io.EOF},
 		{name: "cold ambiguous request", cold: true, failure: context.DeadlineExceeded},
 		{name: "membership ambiguous response", failure: kerr.RequestTimedOut},
 	} {

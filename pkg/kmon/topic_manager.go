@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -24,10 +26,23 @@ type topicAdmin interface {
 	Close()
 }
 
-// Both request paths use the same connection, closed by kadm.
+// Metadata and ID-fenced writes share the client closed by kadm.
 type kafkaTopicAdmin struct {
 	*kadm.Client
 	kmsg.Requestor
+	legacyDeleteOpts []kgo.Opt
+}
+
+// A lost reply can mean the name already belongs to a replacement. Give
+// this one request its own retry policy and let reconciliation rediscover
+// the topic before deciding whether to issue another delete.
+func (a kafkaTopicAdmin) DeleteTopic(ctx context.Context, name string) (kadm.DeleteTopicResponse, error) {
+	client, err := kadm.NewOptClient(a.legacyDeleteOpts...)
+	if err != nil {
+		return kadm.DeleteTopicResponse{}, err
+	}
+	defer client.Close()
+	return client.DeleteTopic(ctx, name)
 }
 
 type pendingRepair struct {
@@ -72,7 +87,11 @@ func NewTopicManagerFromConfig(cfg *config.KMonConfig) (*TopicManager, error) {
 		return nil, fmt.Errorf("producerKafkaConfig: %w", err)
 	}
 
-	admin := kafkaTopicAdmin{Client: kadm.NewClient(client), Requestor: client}
+	admin := kafkaTopicAdmin{
+		Client:           kadm.NewClient(client),
+		Requestor:        client,
+		legacyDeleteOpts: append(slices.Clip(client.Opts()), kgo.RequestRetries(0)),
+	}
 	return newTopicManager(admin, cfg.ProducerMonitoringTopic, interval), nil
 }
 

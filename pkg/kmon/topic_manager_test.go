@@ -28,6 +28,21 @@ func (ctx *delayContext) Done() <-chan struct{} {
 	return ctx.Context.Done()
 }
 
+func TestLegacyDeleteRetries(t *testing.T) {
+	tm, err := NewTopicManagerFromConfig(&config.KMonConfig{
+		ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:19092"}},
+		ProducerMonitoringTopic: identityTopic,
+	})
+	require.NoError(t, err)
+	t.Cleanup(tm.admin.Close)
+	admin := tm.admin.(kafkaTopicAdmin)
+	legacy, err := kgo.NewClient(admin.legacyDeleteOpts...)
+	require.NoError(t, err)
+	t.Cleanup(legacy.Close)
+	require.Zero(t, legacy.OptValue(kgo.RequestRetries))
+	require.Positive(t, admin.Requestor.(*kgo.Client).OptValue(kgo.RequestRetries))
+}
+
 func TestTopicManagerCancellation(t *testing.T) {
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
