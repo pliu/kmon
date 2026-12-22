@@ -22,6 +22,9 @@ type TopicManager struct {
 	reconcileMu             sync.Mutex
 	client                  *kgo.Client
 	admClient               *kadm.Client
+	listTopics              func(context.Context, ...string) (kadm.TopicDetails, error)
+	listBrokers             func(context.Context) (kadm.BrokerDetails, error)
+	metadataDelay           func(context.Context, time.Duration) error
 	topicName               string
 	reconciliationInterval  time.Duration
 	previousBrokerSet       *set.Set[int32]
@@ -36,9 +39,13 @@ func NewTopicManagerFromConfig(cfg *config.KMonConfig) (*TopicManager, error) {
 		return nil, err
 	}
 
+	admin := kadm.NewClient(client)
 	return &TopicManager{
 		client:                 client,
-		admClient:              kadm.NewClient(client),
+		admClient:              admin,
+		listTopics:             admin.ListTopics,
+		listBrokers:            admin.ListBrokers,
+		metadataDelay:          waitForDelay,
 		topicName:              cfg.ProducerMonitoringTopic,
 		reconciliationInterval: time.Duration(cfg.GetTopicReconciliationFrequencyMin()) * time.Minute,
 		reconciling:            false,
@@ -96,20 +103,26 @@ func (tm *TopicManager) maybeReconcileTopic(ctx context.Context) error {
 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, 1*time.Minute)
 	defer timeoutCancel()
 
-	numPartitions, err := tm.getTopicNumPartitions(timeoutCtx)
+	observed, err := tm.observeTopic(timeoutCtx)
 	if err != nil {
 		return err
 	}
 
-	brokerIDs, err := tm.getAllBrokers(timeoutCtx)
+	brokerIDs, err := tm.getAllBrokers(timeoutCtx, observed)
 	if err != nil {
 		return err
 	}
 
-	if tm.reconciling || numPartitions != brokerIDs.Len() || !brokerIDs.Equals(tm.previousBrokerSet) {
+	if err := timeoutCtx.Err(); err != nil {
+		return err
+	}
+	if tm.reconciling || observed.partitions != brokerIDs.Len() || !brokerIDs.Equals(tm.previousBrokerSet) {
 		tm.reconciling = true
 		tm.changeDetectedCallback()
 		if err = tm.reconcileTopic(timeoutCtx, brokerIDs); err != nil {
+			return err
+		}
+		if err := timeoutCtx.Err(); err != nil {
 			return err
 		}
 		tm.doneReconcilingCallback(brokerIDs.Len())
@@ -117,25 +130,6 @@ func (tm *TopicManager) maybeReconcileTopic(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-func (tm *TopicManager) getTopicNumPartitions(ctx context.Context) (int, error) {
-	topicDetails, err := tm.admClient.ListTopics(ctx, tm.topicName)
-	if err != nil {
-		return 0, err
-	}
-
-	if td, exists := topicDetails[tm.topicName]; exists {
-		if td.Err == nil {
-			return len(td.Partitions.Numbers()), nil
-		}
-		if errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
-			return 0, nil
-		}
-		return 0, td.Err
-	}
-
-	return 0, nil
 }
 
 func (tm *TopicManager) createTopic(ctx context.Context, brokerIDs *set.Set[int32]) error {
@@ -150,6 +144,9 @@ func (tm *TopicManager) createTopic(ctx context.Context, brokerIDs *set.Set[int3
 	topic.ReplicaAssignment = tm.generatePartitionAssignment(brokerIDs)
 	createTopicsRequest.Topics = append(createTopicsRequest.Topics, topic)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	resp, err := createTopicsRequest.RequestWith(ctx, tm.client)
 	return tm.handleCreateResponse(resp, err, brokerIDs)
 }
@@ -208,38 +205,12 @@ func (tm *TopicManager) generatePartitionAssignment(brokerIDs *set.Set[int32]) [
 	return replicaAssignments
 }
 
-func (tm *TopicManager) waitUntilTopicExists(ctx context.Context) error {
-	return tm.waitForTopicState(ctx, true)
-}
-
-func (tm *TopicManager) waitUntilTopicNoLongerExists(ctx context.Context) error {
-	return tm.waitForTopicState(ctx, false)
-}
-
-// Metadata comes from a random broker. Allow time for writes to propagate
-// and require five observations of the requested state.
-func (tm *TopicManager) waitForTopicState(ctx context.Context, wantExists bool) error {
-	for sightings := 0; sightings < 5; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		numPartitions, err := tm.getTopicNumPartitions(ctx)
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
-		if err == nil && (numPartitions > 0) == wantExists {
-			sightings++
-		}
-		if err := waitForDelay(ctx, 200*time.Millisecond); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (tm *TopicManager) reconcileTopic(ctx context.Context, brokerIDs *set.Set[int32]) error {
 	log.Info().Msg("Reconciling topic")
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := tm.admClient.DeleteTopic(ctx, tm.topicName); err != nil {
 		if !errors.Is(err, kerr.UnknownTopicOrPartition) {
 			return err
@@ -252,33 +223,4 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, brokerIDs *set.Set[i
 		return err
 	}
 	return tm.waitUntilTopicExists(ctx)
-}
-
-// GetAllBrokers gets all unique broker IDs from both the admin client's list of brokers
-// and from the replicas of all topic partitions to get a stable list as the client's list
-// of brokers is only currently healthy brokers
-func (tm *TopicManager) getAllBrokers(ctx context.Context) (*set.Set[int32], error) {
-	brokerIDs := set.NewSet[int32]()
-
-	brokerDetails, err := tm.admClient.ListBrokers(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, bd := range brokerDetails {
-		brokerIDs.Add(int32(bd.NodeID))
-	}
-
-	topicDetails, err := tm.admClient.ListTopics(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, td := range topicDetails {
-		for _, p := range td.Partitions {
-			for _, r := range p.Replicas {
-				brokerIDs.Add(r)
-			}
-		}
-	}
-
-	return brokerIDs, nil
 }
