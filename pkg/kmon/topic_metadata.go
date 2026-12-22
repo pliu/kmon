@@ -45,13 +45,11 @@ func (tm *TopicManager) readTopic(ctx context.Context, trackCandidate bool) (top
 	if errors.Is(td.Err, kerr.UnknownTopicOrPartition) && len(td.Partitions) == 0 && td.ID == (kadm.TopicID{}) {
 		return topicObservation{}, nil
 	}
-	// The exact entry can establish ID support even if a partition error
-	// makes this layout unusable. Never fall back to a name delete afterward.
-	if td.Err == nil {
-		tm.ids.noteSupport(td.ID)
-		if trackCandidate {
-			tm.ids.rememberCandidate(td.ID)
-		}
+	// Even UNKNOWN_TOPIC_OR_PARTITION can carry a nonzero ID during
+	// propagation. It proves support without proving presence or absence.
+	tm.ids.noteSupport(td.ID)
+	if trackCandidate && td.Err == nil {
+		tm.ids.rememberCandidate(td.ID)
 	}
 	if err := validateTopic(tm.topicName, td); err != nil {
 		return topicObservation{}, err

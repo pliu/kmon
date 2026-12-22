@@ -560,6 +560,16 @@ func testTopicRepairs(t *testing.T) {
 		})
 	}
 
+	t.Run("unknown topic with ID rules out legacy name deletion", func(t *testing.T) {
+		s := newTopicScript()
+		s.see(namedRead(kadm.TopicDetail{Topic: identityTopic, ID: idA, Err: kerr.UnknownTopicOrPartition}), 1)
+		require.ErrorIs(t, s.pass(t, ctx), kerr.UnknownTopicOrPartition)
+		s.see(legacy, 1)
+		require.ErrorContains(t, s.pass(t, ctx), "missing ID")
+		require.Empty(t, s.events)
+		require.Nil(t, s.tm.pending)
+	})
+
 	t.Run("partition error still fences deletion by ID", func(t *testing.T) {
 		s := newTopicScript()
 		td := visibleTopic(idA, 2)
