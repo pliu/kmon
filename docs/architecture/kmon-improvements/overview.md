@@ -1,54 +1,54 @@
-# kmon latency gauge lifetime
+# Stable broker assignments and latency history
 
-A latency quantile on `/metrics` should describe a sampled window of a live monitor. At each one-second refresh, remove both quantiles for each empty window and publish both for each populated one, including a measured zero. Withdrawing a monitor removes its gauges immediately, even if Kafka client shutdown is still in progress.
+When kmon creates the producer monitoring topic, partition 0 goes to the lowest numeric broker ID, partition 1 to the next, and so on. Each broker gets one partition with a single replica. Across kmon creations on the same set of IDs, operators can compare an ordinary partition's measurements for the same broker. A new monitor still starts with empty latency windows.
 
 ## Modules
 
-These are responsibilities in the existing Go module `github.com/pliu/kmon` (Go 1.23.8). Keep the package layout, exported APIs, dependencies and build targets.
+Keep the Go 1.23.8 module `github.com/pliu/kmon`, package layout, pinned dependencies, public interfaces and build targets. The production change is confined to building replica assignments in `pkg/kmon/topic_manager.go`.
 
-| Design | Existing location | Planned change |
-| --- | --- | --- |
-| [Measurements and exposition](modules/measurements.md) | `pkg/kmon/measurements.go`, `metrics.go`, `internal/stats` | Use the existing window result to set or delete a specific pair of series. Update the operator and measurement contracts. |
-| [Monitor lifecycle](modules/monitor-lifecycle.md) | `pkg/kmon/kmon.go`, `monitor.go`, `publisher.go`, shared vectors in `metrics.go` | Serialize gauge mutations with withdrawal and stop. Retain asynchronous monitor replacement. |
-| [Verification](modules/verification.md) | Untagged `pkg/kmon` tests, existing tagged harness and README procedures | Check actual Prometheus output at controlled refreshes and across concurrent teardown and startup. |
+| Module | Location and responsibility |
+| --- | --- |
+| [Managed topic assignment](modules/topic-assignment.md) | `TopicManager` in `pkg/kmon` orders the IDs for each create request. Discovery, reconciliation and adoption retain their existing rules. Includes the operator and Kafka documentation changes. |
+| [Measurements and exposition](modules/measurements.md) | `measurements.go`, `metrics.go` and `internal/stats` retain partition labels, independent windows and removal of expired gauge pairs. |
+| [Monitor lifecycle](modules/monitor-lifecycle.md) | `kmon.go`, `monitor.go`, `publisher.go` and `metrics.go` retain serialized withdrawal, asynchronous replacement and ownership of published gauges. |
+| [Verification](modules/verification.md) | Extend the existing request and Kafka tests to compare exact mappings. Retain the controlled refresh and monitor handoff tests. |
 
 ## Interactions
 
 ```mermaid
 flowchart TD
-    K[KMon] -->|install| M[Monitor]
-    M --> P[Partition publishers]
-    M --> F[Consumer]
-    P -->|timely success| W[Latency windows]
-    F -->|eligible observation| W
-    W -->|one second refresh| G[Gauge publication]
-    K -->|withdraw| G
-    M -->|stop| G
-    G --> V[Prometheus gauge vectors]
+    R[Producer topic reconciliation] -->|unchanged| K[Keep monitor]
+    R -->|confirmed absence| C[Create with sorted broker IDs]
+    C --> V[Confirm visible topic]
+    R -->|compatible replacement| A[Adopt existing layout]
+    V -->|compatible| M[Install fresh monitor]
+    A --> M
+    M --> P[Probe physical partitions]
+    P --> W[Independent latency windows]
+    W -->|every second| G[Publish or remove gauge pairs]
 ```
 
-`main.go` reads JSON via `pkg/config`, starts one `KMon` and serves the default Prometheus registry at `/metrics` on port 2112 by default. The producer-side `TopicManager` serializes reconciliation, confirms changes to the managed topic and calls `KMon` to withdraw or install a monitor. Each installation gets fresh franz-go clients from `pkg/clients`, a UUID, a fixed physical partition count and new statistics windows. Topic ID identifies the Kafka log. UUID identifies probes. Neither appears in metric labels.
+`main.go` reads JSON through `pkg/config`, runs one `KMon` and serves the default Prometheus registry at `/metrics` on port 2112 by default. The manager serializes producer-side decisions. After confirming a change it withdraws the old monitor once, before repair or adoption. A confirmed destructive correction targets the old log first. The manager evaluates fresh metadata before choosing whether to create or adopt.
 
-The monitor sends an initial batch, warms up for three seconds, then starts polling, periodic sampling and the independent quantile ticker. Delivery and fetch paths increment counters directly. Only the ticker publishes latency values. The consumer can renew a mirror destination subscription without replacing the monitor.
+An installation passes the observed partition count to `KMon`. The monitor gets fresh franz-go clients, a UUID, per-partition publishers and new windows. The Kafka topic ID identifies the log. The UUID identifies the monitor's probes. The partition number selects the physical target and supplies the ordinary metric label. Metrics omit the broker ID, topic ID and UUID.
 
 ## Behavior
 
-### Existing gap
+### Why the ordering matters
 
-The four `GaugeVec` collectors live for the process. Today `Monitor.updateQuantiles` returns when `Stats.Percentile` reports no result. The last exported children remain visible even after all samples expire. Cancellation leaves them behind too. This explains why the earlier broker-stall exercise still showed end-to-end p99 of 0 ms and acknowledgement p99 of 1 ms at 33 seconds with a five-second window.
+In the inspected checkout, `internal/set.Set.Items` copies keys by ranging over a Go map. `generatePartitionAssignment` immediately uses the iteration index as the partition number. Even equal sets can produce different orders. The existing `requireManagedCreate` accepts any permutation of the brokers. This explains how the reported nine creates could produce two layouts and a restart could switch the replica sequence from `[2, 3, 1]` to `[1, 2, 3]` without changing a series label.
 
-### New contract
+### What operators can compare
 
-| Event | Output after the operation |
+| Event | Result |
 | --- | --- |
-| No first sample yet, or first refresh finding a window empty | That family and partition have neither `p50` nor `p99`. |
-| Refresh finds samples | Both series show current integer millisecond values. A zero is visible. One fresh sample suffices for recovery. |
-| Only acknowledgements continue | Acknowledgement quantiles update while the three consume families expire on their own windows. Healthy partitions keep updating. |
-| Confirmed withdrawal or monitor stop | All pairs still owned by the old monitor disappear, including removed partitions. During repair or warmup there is no carryover. |
-| A retiring worker runs late | It cannot recreate a series or change its successor's output. |
+| Managed creates with IDs 11, 2 and 7 in any order | Partitions 0, 1 and 2 always have sole replicas 2, 7 and 11 respectively. Retries, new managers and new log IDs use the same rule. |
+| A different ID set, even of the same size | A broker's numeric rank can change. Verify the assignment before comparing across the change. |
+| Compatible external replacement on a running service | Adopt its actual layout and preserve records and settings. A different replica order alone never triggers repair. Initial managed provisioning can still replace an existing topic. |
+| First populated refresh after warmup or expiry | Export both p50 and p99 for the sampled family and partition. A measured 0 ms stays visible. |
+| First refresh finding an empty window | Remove both quantiles for that window. Peers and other families continue independently, including acknowledgements when consumption stops. |
+| Withdrawal or stop | Immediately remove all gauge pairs still owned by that monitor, including dropped partitions. Late work cannot overwrite or erase successor values. Counters remain cumulative within the process. |
 
-The guarantee applies to a gather started after a completed refresh or withdrawal. An in-progress scrape can straddle updates to individual series. Prometheus storage, scrape intervals and dashboard display of older samples are outside the exporter.
+The mapping guarantee starts with topics created under this rule. Earlier layouts and externally assigned topics can differ. In mirror mode, only the source is managed and all measurements still use `partition="0"`. Gauge removal leaves stored Prometheus history intact. A scrape already in progress can straddle changes.
 
-### Preserved behavior
-
-Keep the 100 ms sampling and 60-second window defaults, integer millisecond precision, three-second warmup, five-second delivery deadline, correlation and failure rules, cumulative counters, mirror aggregation, Kafka assignments, topic identity checks, retries and HTTP shutdown. Keep the existing `docs/architecture/kmon` contracts for those paths. This change introduces no new metrics, labels, configuration, recovery triggers or background jobs.
+Preserve the existing sampling, delivery deadlines, failure accounting, mirror renewal, identity checks, recovery timing and HTTP shutdown described in `docs/architecture/kmon`. There are no new configuration fields, metrics, storage, Kafka operations or background jobs.
