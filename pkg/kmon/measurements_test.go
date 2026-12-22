@@ -64,6 +64,7 @@ func TestProbeMeasurements(t *testing.T) {
 			t.Run("direct records", func(t *testing.T) {
 				client := newProbeClient()
 				m := NewMonitorWithClients(client, "topic", client, "id", 3, time.Second, time.Minute, mirror)
+				require.Equal(t, mirror, m.isMirror)
 				before := readMeasurementCounts(t)
 				record := &kgo.Record{Key: []byte("id"), Partition: 1, Timestamp: time.Unix(0, 0)}
 				now := record.Timestamp.Add(3 * time.Millisecond)
@@ -92,8 +93,17 @@ func TestProbeMeasurements(t *testing.T) {
 func testHealthyMeasurements(t *testing.T, mirror bool) {
 	client := newProbeClient()
 	m := NewMonitorWithClients(client, "topic", client, "id", 3, time.Second, 5*time.Minute, mirror)
+	require.Equal(t, mirror, m.isMirror)
 	clock := useManualClock(m)
 	before := readMeasurementCounts(t)
+	total := [3]int{3, 3, 3}
+	// Register first so startTestConsumer's cleanup joins all work before these checks.
+	t.Cleanup(func() {
+		client.requireClosed(t, total)
+		require.Empty(t, m.publishers)
+		require.Nil(t, m.measurements)
+		require.Zero(t, clock.registrations())
+	})
 	ctx := client.startTestConsumer(t, m)
 	for round := 1; round <= 3; round++ {
 		sent := clock.read()
@@ -101,13 +111,18 @@ func testHealthyMeasurements(t *testing.T, mirror bool) {
 		probes := client.takeProbes(t, 3)
 		clock.advance(t, 2500*time.Microsecond)
 		records := make([]*kgo.Record, 3)
+		var timestamps []time.Time
 		for p := range 3 {
+			require.Contains(t, probes, p)
 			probe := probes[p]
 			require.Equal(t, "topic", probe.record.Topic)
 			require.Equal(t, "id", string(probe.record.Key))
 			require.Equal(t, int32(p), probe.record.Partition)
 			encoded := wireTime(t, probe)
-			if !mirror {
+			require.Equal(t, strconv.FormatInt(encoded.UnixNano(), 10), string(probe.record.Value))
+			if mirror {
+				timestamps = append(timestamps, encoded)
+			} else {
 				require.Equal(t, sent, encoded)
 			}
 			probe.complete(&probe.record, nil)
@@ -117,6 +132,9 @@ func testHealthyMeasurements(t *testing.T, mirror bool) {
 				record.Partition = (record.Partition + 1) % 3
 			}
 			records[p] = &record
+		}
+		if mirror {
+			require.ElementsMatch(t, []time.Time{sent, sent.Add(time.Nanosecond), sent.Add(2 * time.Nanosecond)}, timestamps)
 		}
 		clock.advance(t, 5*time.Millisecond)
 		client.deliver(t, "topic", records)
@@ -130,6 +148,19 @@ func testHealthyMeasurements(t *testing.T, mirror bool) {
 			require.Equal(t, slices.Repeat([]int64{7}, n), m.e2eStats[p].Values())
 		}
 	}
+
+	// Bad records must also leave existing measurements intact on every partition.
+	var ignored []*kgo.Record
+	now := clock.read()
+	for p := range 3 {
+		value := strconv.AppendInt(nil, now.Add(-time.Millisecond).UnixNano()+int64(p), 10)
+		ignored = append(ignored,
+			&kgo.Record{Partition: int32(p), Key: []byte("other"), Value: value, Timestamp: now},
+			&kgo.Record{Partition: int32(p), Key: []byte("id"), Value: []byte("invalid"), Timestamp: now},
+		)
+	}
+	client.deliver(t, "topic", ignored)
+	before.check(t, m, total, [3]int{}, total)
 }
 
 func testFetchOrder(t *testing.T, mirror bool, outcome string) {

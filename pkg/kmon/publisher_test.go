@@ -318,6 +318,7 @@ func testPartitionStall(t *testing.T, mirror bool, mode submissionMode) {
 		probes := client.takeProbes(t, n)
 		require.Contains(t, probes, 0)
 		require.Contains(t, probes, 2)
+		require.WithinDuration(t, time.Now(), wireTime(t, probes[0]), time.Second)
 		if wantMiddle {
 			held = append(held, probes[1])
 		}
