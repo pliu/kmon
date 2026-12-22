@@ -36,9 +36,6 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 			}
 			continue
 		}
-		// The exact named read is evidence even if broker discovery fails.
-		// Never compare a retired ID against a newer broker listing.
-		tm.ids.rememberCandidate(obs.id)
 		if brokers == nil {
 			if early && tm.pending == nil && obs.present && obs == tm.applied {
 				return nil

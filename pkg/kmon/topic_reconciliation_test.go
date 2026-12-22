@@ -533,6 +533,33 @@ func testTopicRepairs(t *testing.T) {
 		})
 	}
 
+	for _, source := range []string{"named read", "full listing"} {
+		t.Run("partition error preserves predecessor from "+source, func(t *testing.T) {
+			s := running(t, a)
+			td := visibleTopic(idB, 2)
+			p := td.Partitions[1]
+			p.Err = kerr.LeaderNotAvailable
+			td.Partitions[1] = p
+			if source == "named read" {
+				s.see(namedRead(td), 1)
+			} else {
+				s.see(a, 1)
+				s.listAt(1, namedRead(td).topics)
+			}
+			require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
+			require.Empty(t, s.events)
+
+			s.see(namedRead(visibleTopic(idC, 1)), 5)
+			s.see(b, 5) // Stale healthy layout after the deletion of C.
+			s.see(missing, 5)
+			s.see(namedRead(visibleTopic(kadm.TopicID{4}, 2)), 5)
+			require.NoError(t, s.pass(t, ctx))
+			requireDeleteID(t, s.requests[0], idC)
+			require.Equal(t, []string{"withdraw", "delete", "create", "install 2"}, s.events)
+			require.Equal(t, kadm.TopicID{4}, s.tm.applied.id)
+		})
+	}
+
 	t.Run("partition error still fences deletion by ID", func(t *testing.T) {
 		s := newTopicScript()
 		td := visibleTopic(idA, 2)

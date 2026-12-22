@@ -21,7 +21,13 @@ type topicObservation struct {
 	partitions int
 }
 
+// Reconciliation records identities even if the layout cannot be used.
+// Standalone partition counts never touch the pass-owned candidate maps.
 func (tm *TopicManager) observeTopic(ctx context.Context) (topicObservation, error) {
+	return tm.readTopic(ctx, true)
+}
+
+func (tm *TopicManager) readTopic(ctx context.Context, trackCandidate bool) (topicObservation, error) {
 	if err := ctx.Err(); err != nil {
 		return topicObservation{}, err
 	}
@@ -43,6 +49,9 @@ func (tm *TopicManager) observeTopic(ctx context.Context) (topicObservation, err
 	// makes this layout unusable. Never fall back to a name delete afterward.
 	if td.Err == nil {
 		tm.ids.noteSupport(td.ID)
+		if trackCandidate {
+			tm.ids.rememberCandidate(td.ID)
+		}
 	}
 	if err := validateTopic(tm.topicName, td); err != nil {
 		return topicObservation{}, err
@@ -51,7 +60,7 @@ func (tm *TopicManager) observeTopic(ctx context.Context) (topicObservation, err
 }
 
 func (tm *TopicManager) getTopicNumPartitions(ctx context.Context) (int, error) {
-	observed, err := tm.observeTopic(ctx)
+	observed, err := tm.readTopic(ctx, false)
 	return observed.partitions, err
 }
 
@@ -147,10 +156,12 @@ func (tm *TopicManager) getAllBrokers(ctx context.Context, observed topicObserva
 	for name, td := range topics {
 		tm.ids.noteSupport(td.ID)
 		if name == tm.topicName {
+			if td.Topic == name && td.Err == nil {
+				tm.ids.rememberCandidate(td.ID)
+			}
 			if err := validateTopic(name, td); err != nil {
 				return nil, fmt.Errorf("discover brokers: %w", err)
 			}
-			tm.ids.rememberCandidate(td.ID)
 			for _, partition := range td.Partitions {
 				for _, id := range partition.Replicas {
 					discovery.ids.Add(id)
