@@ -101,6 +101,10 @@ func namedLayout(name string, id kadm.TopicID) kadm.TopicDetail {
 func TestIntegrationFixture(t *testing.T) {
 	t.Run("prelaunch recording", testServiceEvents)
 	t.Run("fault timing", testFaultTiming)
+	t.Run("mirror destination absence", testMirrorAbsence)
+	t.Run("relay offset continuation", testRelayContinuation)
+	t.Run("relay failed delivery", testRelayFailures)
+	t.Run("relay worker cleanup", testRelayCleanup)
 	t.Run("automatic request retries disabled", func(t *testing.T) {
 		client, err := newFixtureClient([]string{"broker:9092"})
 		require.NoError(t, err)
@@ -705,4 +709,154 @@ func testFaultTiming(t *testing.T) {
 	k.monitor.Store(nil)
 	_, err = topic.beginFault(k, start)
 	require.ErrorContains(t, err, "before fault")
+}
+
+func testMirrorAbsence(t *testing.T) {
+	f, s, k, start := stubService(t, true)
+	p := f.topics[0].phase("confirm destination absence", time.Second)
+	defer p.cancel()
+	target := serviceTarget{
+		id: start.id, unchanged: &start, installations: start.installations,
+		destination: start.destination, destinationID: start.destinationID, destinationAbsent: true,
+	}
+	_, ready, err := p.observeService(p.ctx, k.currentMonitor, target)
+	require.NoError(t, err)
+	require.False(t, ready, "the deleted ID is still visible")
+
+	original := s.list
+	dest := kadm.TopicDetail{Topic: start.destination.name, Err: kerr.UnknownTopicOrPartition}
+	s.list = func(ctx context.Context, name string) (kadm.TopicDetails, error) {
+		if name == dest.Topic {
+			return kadm.TopicDetails{name: dest}, nil
+		}
+		return original(ctx, name)
+	}
+	_, ready, err = p.observeService(p.ctx, k.currentMonitor, target)
+	require.NoError(t, err)
+	require.True(t, ready)
+
+	dest = namedLayout(dest.Topic, kadm.TopicID{3})
+	_, err = p.waitService(k.currentMonitor, target)
+	require.ErrorContains(t, err, "competing destination")
+}
+
+func stubRelay(t *testing.T, f *integrationFixture, next int64) (*mirrorRelay, *probeClient) {
+	t.Helper()
+	c := newProbeClient()
+	c.mode[2] = holdCallback
+	r := f.startRelay(c, "source", "destination", "A", next)
+	t.Cleanup(func() {
+		f.cancel()
+		await(t, r.worker.done)
+	})
+	await(t, c.polling)
+	return r, c
+}
+
+func relayBatch(offset int64) kgo.Fetches {
+	return kgo.Fetches{namedFetch("source", kgo.FetchPartition{Partition: 1, Records: []*kgo.Record{
+		{Topic: "source", Partition: 1, Offset: offset, Key: []byte("A"), Value: []byte("123")},
+		{Topic: "source", Partition: 1, Offset: offset + 1, Key: []byte("A"), Value: []byte("456")},
+	}})}
+}
+
+func testRelayContinuation(t *testing.T) {
+	f, _ := stubFixture(t, "source", "destination")
+	checkOffset := func(next int64, want kgo.Offset) {
+		client, err := newRelayClient([]string{"broker:9092"}, "source", next)
+		require.NoError(t, err)
+		defer client.Close()
+		require.Equal(t, map[string]map[int32]kgo.Offset{"source": {1: want}}, client.OptValue(kgo.ConsumePartitions))
+	}
+	checkOffset(0, kgo.NewOffset().AtStart())
+	first, c := stubRelay(t, f, 0)
+	c.sendFetches(t, relayBatch(7))
+	write := await(t, c.probes)
+	require.Equal(t, "destination", write.record.Topic)
+	require.Equal(t, int32(2), write.record.Partition)
+	require.Equal(t, []byte("A"), write.record.Key)
+	require.Equal(t, []byte("123"), write.record.Value)
+	first.stop()
+	require.NoError(t, write.ctx.Err())
+	write.record.Offset = 30 // The restart position comes from the source.
+	write.complete(&write.record, nil)
+	require.NoError(t, first.stopAndJoin(f.work))
+	require.Equal(t, 1, first.copies)
+	require.Equal(t, int64(8), first.next)
+	c.requireClosed(t, [3]int{0, 0, 1})
+
+	checkOffset(first.next, kgo.NewOffset().At(8))
+	second, fresh := stubRelay(t, f, first.next)
+	batch := relayBatch(first.next)
+	batch.Records()[0].Key = []byte("foreign")
+	fresh.sendFetches(t, batch)
+	write = await(t, fresh.probes)
+	require.Equal(t, []byte("456"), write.record.Value)
+	write.complete(&write.record, nil)
+	await(t, fresh.polling)
+	require.NoError(t, second.stopAndJoin(f.work))
+	require.Equal(t, 1, second.copies)
+	require.Equal(t, int64(10), second.next)
+	fresh.requireClosed(t, [3]int{0, 0, 1})
+}
+
+func testRelayFailures(t *testing.T) {
+	for _, failure := range []string{"poll", "delivery", "wrong partition", "unconfirmed"} {
+		t.Run(failure, func(t *testing.T) {
+			f, _ := stubFixture(t, "source", "destination")
+			r, c := stubRelay(t, f, 9)
+			batch := relayBatch(9)
+			if failure == "poll" {
+				batch[0].Topics[0].Partitions[0].Err = kerr.NotLeaderForPartition
+			}
+			c.sendFetches(t, batch)
+			var calls [3]int
+			if failure != "poll" {
+				calls[2] = 1
+				write := await(t, c.probes)
+				switch failure {
+				case "delivery":
+					write.complete(&write.record, kerr.RequestTimedOut)
+				case "wrong partition":
+					write.record.Partition = 0
+					write.complete(&write.record, nil)
+				case "unconfirmed":
+					f.cancel()
+				}
+			}
+			await(t, r.worker.done)
+			switch failure {
+			case "poll":
+				require.ErrorIs(t, r.worker.err, kerr.NotLeaderForPartition)
+			case "delivery":
+				require.ErrorIs(t, r.worker.err, kerr.RequestTimedOut)
+			case "wrong partition":
+				require.ErrorContains(t, r.worker.err, "unexpected destination acknowledgement")
+			case "unconfirmed":
+				require.ErrorIs(t, r.worker.err, context.Canceled)
+			}
+			require.Equal(t, int64(9), r.next)
+			require.Zero(t, r.copies)
+			c.requireClosed(t, calls)
+			require.ErrorIs(t, f.shutdown(time.Second, time.Second), r.worker.err)
+		})
+	}
+}
+
+func testRelayCleanup(t *testing.T) {
+	f, s := stubFixture(t, "source", "destination")
+	for _, topic := range f.topics {
+		topic.owned = true
+	}
+	r, c := stubRelay(t, f, 0)
+	s.onDelete = func(context.Context, string) {
+		select {
+		case <-r.worker.done:
+			c.requireClosed(t, [3]int{})
+		default:
+			require.FailNow(t, "deletion before relay joined")
+		}
+	}
+	require.NoError(t, f.shutdown(time.Second, time.Second))
+	require.Equal(t, []string{"delete source", "list source", "delete destination", "list destination", "close"}, s.events)
 }

@@ -264,6 +264,7 @@ type integrationPhase struct {
 	fault     *serviceFault
 	recovery  string
 	growth    sampleGrowth
+	worker    *fixtureWorker
 }
 
 func (topic *fixtureTopic) phase(name string, budget time.Duration) *integrationPhase {
@@ -305,6 +306,16 @@ func (p *integrationPhase) failure(want string, cause error) error {
 }
 
 func (p *integrationPhase) active() error {
+	if p.worker != nil {
+		select {
+		case <-p.worker.done:
+			if p.worker.err != nil {
+				return fmt.Errorf("%s: %w", p.worker.name, p.worker.err)
+			}
+			return fmt.Errorf("%s returned unexpectedly", p.worker.name)
+		default:
+		}
+	}
 	select {
 	case <-p.topic.f.returned:
 		return fmt.Errorf("%s returned unexpectedly", p.topic.f.owner)
@@ -675,6 +686,7 @@ type serviceTarget struct {
 
 	// A separate destination selects mirror mode.
 	destination        *fixtureTopic
+	destinationAbsent  bool
 	destinationID      kadm.TopicID
 	excludeDestination kadm.TopicID
 	minConsume         int
@@ -683,7 +695,9 @@ type serviceTarget struct {
 func (target serviceTarget) String() string {
 	want := fmt.Sprintf("3 ready partitions with one replica, ID=%s previous=%v unchanged=%v installations=%d require all samples=%t",
 		target.id, target.previous, target.unchanged, target.installations, target.samples)
-	if target.destination != nil {
+	if target.destinationAbsent {
+		want += " absent mirror destination=" + target.destination.name
+	} else if target.destination != nil {
 		want += fmt.Sprintf(" mirror destination=%s 3 partitions with three replicas ID=%s excluded=%s minimum consume=%d",
 			target.destination.name, target.destinationID, target.excludeDestination, target.minConsume)
 	}
@@ -739,7 +753,17 @@ func (p *integrationPhase) observeService(ctx context.Context, current func() *M
 		installs[len(installs)-1] != (installation{m, stats.uuid})) {
 		return obs, false, nil
 	}
-	if m.producerTopic != p.topic.name || (mirror && (m.consumerTopic != target.destination.name || !topicReady(dest, 3, 3))) {
+	if m.producerTopic != p.topic.name || (mirror && m.consumerTopic != target.destination.name) {
+		return obs, false, nil
+	}
+	if target.destinationAbsent {
+		if !errors.Is(dest.Err, kerr.UnknownTopicOrPartition) {
+			if dest.ID == target.destinationID {
+				return obs, false, nil // D1 may still be visible during deletion.
+			}
+			return obs, false, fmt.Errorf("competing destination: %s", describeTopic(dest))
+		}
+	} else if mirror && !topicReady(dest, 3, 3) {
 		return obs, false, nil
 	}
 	return obs, target.matches(obs), nil
@@ -757,7 +781,7 @@ func (target serviceTarget) matches(obs serviceObservation) bool {
 			return false
 		}
 	}
-	if target.destination != nil {
+	if target.destination != nil && !target.destinationAbsent {
 		if obs.destinationID == target.excludeDestination ||
 			(target.destinationID != (kadm.TopicID{}) && obs.destinationID != target.destinationID) {
 			return false
