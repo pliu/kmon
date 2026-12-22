@@ -21,17 +21,19 @@ var (
 )
 
 func (m *Monitor) commitQuantiles(ctx context.Context, gauge *prometheus.GaugeVec, partition string, values []int64, available bool) {
-	if !available {
-		return
-	}
 	quantilesMu.Lock()
 	defer quantilesMu.Unlock()
 	if m.quantilesRetired || ctx.Err() != nil {
 		return
 	}
+	pair := quantilePair{gauge, partition}
+	if !available {
+		m.deleteQuantilesLocked(pair)
+		return
+	}
 	gauge.WithLabelValues(partition, "p50").Set(float64(values[0]))
 	gauge.WithLabelValues(partition, "p99").Set(float64(values[1]))
-	quantileOwners[quantilePair{gauge, partition}] = m
+	quantileOwners[pair] = m
 }
 
 // Caller holds quantilesMu.

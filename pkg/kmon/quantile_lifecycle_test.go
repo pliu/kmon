@@ -129,9 +129,10 @@ func testEarlyQuantileStop(t *testing.T, phase string) {
 func testQuantileOwnership(t *testing.T) {
 	_, counts := gatherMeasurements(t)
 	first := NewMonitorWithClients(nil, "source", nil, "first", 2, time.Hour, time.Minute, false)
-	useQuantileClock(first)
+	clock := useQuantileClock(first)
 	ctx, stopFirst := startTestPublisher(t, first)
 	first.producerAckStats[0].Add(10)
+	clock.advance(t, time.Second)
 	first.producerAckStats[1].Add(11)
 	first.e2eStats[0].Add(12)
 	first.e2eStats[1].Add(13)
@@ -144,7 +145,7 @@ func testQuantileOwnership(t *testing.T) {
 	requireMeasurements(t, want, counts)
 
 	second := NewMonitorWithClients(nil, "source", nil, "second", 1, time.Hour, time.Minute, false)
-	useQuantileClock(second)
+	secondClock := useQuantileClock(second)
 	live, stopSecond := startTestPublisher(t, second)
 	for _, sample := range []int64{21, 22, 23, 24, 29} {
 		second.producerAckStats[0].Add(sample)
@@ -157,6 +158,16 @@ func testQuantileOwnership(t *testing.T) {
 	want.pair(ackMetric, "0", 23, 24)
 	requireMeasurements(t, want, counts)
 	first.refreshQuantiles(cancelled)
+	requireMeasurements(t, want, counts)
+
+	// Only the pair now owned by the second writer has expired on the first.
+	clock.advance(t, 5*time.Second)
+	first.refreshQuantiles(ctx)
+	requireMeasurements(t, want, counts)
+
+	// A cancelled refresh cannot delete a pair even if it owns it.
+	secondClock.advance(t, 6*time.Second)
+	second.refreshQuantiles(cancelled)
 	requireMeasurements(t, want, counts)
 
 	// Either child may already be absent when its owner stops.
