@@ -2,66 +2,70 @@
 
 ## Responsibility
 
-Prove series membership and values at the Prometheus boundary without Kafka, wall-clock expiry sleeps or changes to production durations. Use the existing live suite for regression coverage. Counts inside `Stats` alone cannot detect a stale exported child.
+Prove the exact partition-to-broker mapping on repeated creates and show that a differently placed compatible topic survives adoption. Retain the existing tests for metric labels, window expiry, recovery and overlapping monitor lifetimes. A broker set comparison alone would accept the reported defect.
 
 ## Interface
 
-Add sequential, untagged tests in package `kmon`, grouped under `TestQuantileRefresh` and `TestQuantileLifecycle`. Follow the repository's `testify/require` convention in the test goroutine. Send worker observations through channels. Use `await` and `runPromptly` as bounded failure guards. Register releases, cancellation and joins before launching workers.
+Use the existing `kmon` test package and `testify/require`. Run deterministic cases without Kafka or wall-clock sleeps. Keep assertions in the test goroutine, communicate worker observations through channels and register cleanup before starting workers.
 
-| Test input or observation | Use |
+| Test surface | Evidence |
 | --- | --- |
-| Windows | Follow `startOutage` in `outage_test.go`. Before launch replace every entry of all four maps with `stats.NewStatsWithClock` using five seconds and the same `manualClock`. `useManualClock` alone only changes monitor timing. Preserve the existing five-minute outage tests. |
-| Refreshes | Call the production one-pass helper synchronously at each virtual second. For tests of the actual loop use the [ticker factory](measurements.md) to capture the one-second request, control tick delivery and verify stop. |
-| Traffic | Reuse `probeClient`, held callbacks, manual time, `startTestConsumer` and `deliver` for real correlations and counter deltas. The next poll is a barrier for clean records. Use direct window insertion for isolated family and rank cases. |
-| Output | Gather the actual vectors via `prometheus.DefaultGatherer.Gather()`. Require no error. Filter to the four exact metric names and compare the complete set of (name, partition, quantile) and gauge values. An absent family yields no entries. Reject missing or extra labels, duplicates and non-finite substitutes. Never probe for absence using `WithLabelValues`, which creates a zero child. |
-| Counters | Gather `kmon_produce_message_count`, `kmon_consume_message_count`, `kmon_produce_message_failure_count` and `kmon_consume_message_failure_count` by partition. Include positive baselines for failures via controlled errors. Check both membership and cumulative values against expected event deltas. Existing counter helpers can create missing children, so use those only for deltas on established labels. |
-
-Do not run these cases in parallel or reset shared vectors. Retire every test publisher of gauges, stop timers and release blocked work even after a failure. Keep the parallel tagged tests' per-monitor readiness checks independent of global metrics.
+| `topic_manager_test.go`, new `TestPartitionAssignment` | Fresh `set.Set[int32]` inputs, the actual generator and captured `createTopic` requests across calls and manager instances. |
+| `topic_script_test.go`, `requireManagedCreate` | Exact assignment order and unchanged managed request fields for every caller. |
+| `topic_reconciliation_test.go`, `TestTopicIdentity` repair cases | The existing `topicScript` records admin requests and callback events independently of mocked metadata. |
+| `kmon_integration_test.go`, `TestKMonIntegration` | Actual Kafka replica lists on the same managed name across three distinct managed log IDs. Keep the integration build tag. |
+| `quantile_helpers_test.go`, `TestQuantileRefresh` and `TestQuantileLifecycle` | Gathered gauge and counter series before and after controlled refreshes, withdrawal and stop. |
 
 ## Interactions
 
-For lifecycle tests supply fake clients through `KMon.newMonitor` and use the real serialized callbacks, child contexts and `Monitor.Start`. Use the existing warmup timer control, a long sample period and controlled quantile ticks. Wait for the consumer and ticker to start. Use synchronous passes with the ticker idle for exact before/after observations. For an in-flight tick, arm a test clock wrapping one window's `Now` after seeding. Signal entry into the percentile read and hold it on a releasable channel. Retirement must complete while that read is paused. Never use elapsed time to order competing operations. Wait on `monitorWG` only after the last launch and all callback registration have finished.
+**Request checks.** In `requireManagedCreate`, keep the single named topic, -1 count fields, zero-based entry index, one replica per entry and three exact settings. Replace `require.ElementsMatch` on the collected broker IDs with `require.Equal` against the expected sequence. Existing callers already give ascending expectations. Keep configuration comparison by name and value because the settings come from a separate map. Retain order-insensitive checks for actual sets such as `appliedBrokers`. Never sort the received assignments before checking them.
+
+**Reconciliation checks.** Use `newTopicScript`, its recorded `requests` and `events`, and `s.pass` for serialized passes. Stubbed topic metadata simulates visibility. Inspect the outgoing `*kmsg.CreateTopicsRequest` itself for proof of the proposed placement. The existing repeated-absence and retry scenarios must keep checking every managed create, including two creates within one repair.
+
+**Measurement checks.** Keep gauge tests sequential. Use `useQuantileClock` to put all four families on the same manual five-second clock before launch. Use held `probeClient` callbacks, controlled fetches and the next poll as a barrier for clean records. Drive synchronous `refreshQuantiles` passes for exact observations. Exercise the actual loop with `controlQuantileTicker`, checking the one-second request and ticker stop. Use channels for ordering and `await` and `runPromptly` only as bounded failure guards.
 
 ## Behavior
 
-### Five-second stall and recovery
+### Assignment and adoption regressions
 
-Use three ordinary partitions on one monitor. At virtual time zero insert all four initial samples on partition 1 at the same instant. On each subsequent whole-second tick, first deliver the scheduled peer records and then run exactly one pass. Gather before and after the transitions.
+1. Exercise all six insertion orders of 11, 2 and 7, including already sorted, reversed and mixed orders. For each order build a fresh set and manager backed by the script. Require exactly the following result from the generator and each captured request. Use fixed expectations independent of the production sort.
 
-| Phase | Required evidence |
+   | Entry index | Partition | Complete replica list |
+   | ---: | ---: | --- |
+   | 0 | 0 | `[2]` |
+   | 1 | 1 | `[7]` |
+   | 2 | 2 | `[11]` |
+
+2. Call `createTopic` twice per order with the same set and the script's successful responses. Require both calls to succeed and exactly two create requests per manager. Check each with `requireManagedCreate`. Compare the complete ordered `ReplicaAssignment` slices, including nested replica lists, with `require.Equal` against the first captured create across all orders. Compare assignments separately from request configs. Verify input membership remains unchanged. Cover a singleton ID zero and an empty non-nil set directly at the generator. Retain the discovery errors for an empty or malformed live list.
+3. In `testTopicRepairs`, start from the existing running two-partition baseline A on brokers 0 and 1. Supply a fresh compatible topic B with a different nonzero ID. Set both leader and sole replica to 1 for partition 0 and to 0 for partition 1. Keep valid partition keys and topic names. Supply five matching reads and matching listings. Require exactly one withdrawal and one installation of size two, B applied, pending repair cleared and no admin writes. Recheck B with the broker list reversed and require no further callbacks or writes. Keep cold provisioning, genuine membership changes, wrong counts, ambiguous responses and `TopicAlreadyExists` coverage.
+4. In the existing tagged `TestKMonIntegration`, snapshot `topic.last` immediately after each successful `waitForRecovery` at startup, deletion recovery and final size correction. Check the snapshot ID against the returned observation. Read the complete replica lists by partition key 0, 1, 2. Require one nonnegative ID each in strictly increasing order. Compare both later mappings exactly with the first while retaining the distinct ID and monitor checks. Use the metadata already read by the fixture, without new waits, admin calls or topics. Exclude the external four-partition fault. Leave shared readiness checks order-independent and keep `TestKMonSameSizeReplacement` verifying the external ID and marker record.
+
+### Existing five-second window checks
+
+Gather via `prometheus.DefaultGatherer.Gather()` and require no error. Compare the complete set of four latency families by name, partition, quantile and value. An absent family has no entries. Reject duplicates, unexpected labels, missing values and non-finite substitutes. Gather all four counters by name and partition against initial values plus expected deltas, including positive failure baselines. Checking absence through a creating accessor would manufacture a zero. Never reset shared vectors.
+
+| Controlled phase | Required observation |
 | --- | --- |
-| Empty start | Two empty passes create no gauge children. |
-| Initial traffic | Populate every family on all three indices. Require all 24 series on the first refresh. Include real zero-duration observations by acknowledging and delivering at the send instant with matching broker time. |
-| Seconds 1 through 5 | Submit one probe on 1 at second 1 and withhold its callback and record. Complete fresh probes on 0 and 2 every second. Keep all eight series on 1 through exact age five. Check rising peer successes and changing values using known latencies, including a peer with both quantiles at zero. |
-| Seconds 6 and 7 | Require precisely the 16 peer series at second 6, the first expired refresh. Check actual peer values against the input ranks. Require one produce failure for the expired probe. Release its late callback and deliver its copy. Check unchanged absence on 1 at second 7. |
-| Recovery | Submit a new successful probe and eligible record on 1. Check absence before the tick, then all eight series on the very next refresh. Each pair must equal its single new sample, chosen to differ from the pre-stall value. Check continuing peer updates, unchanged UUID and expected cumulative counters. |
+| Two empty passes, then initial traffic | No gauge children, then all 24 series for three partitions. Partition 0 has real zero-duration samples. |
+| Seconds 1 through 5 | For the probe sent to partition 1 at second 1, withhold the callback and record. Samples from second 0 remain through age five. Peers 0 and 2 progress every second with zero and increasing values respectively. |
+| Seconds 6 and 7 | Exactly 16 peer series remain. The outstanding probe incurs one failure. Its late completion and copy cannot restore samples. |
+| Second 8 | With a fresh success and eligible record on 1, its eight series remain absent before the refresh and all return at that refresh with the new values. Peers continue and the UUID stays unchanged. |
+| Independent families | Expire each family alone and restore it while the other three stay current. For 1, 2, 3, 4, 9 ms require p50 of 3 and p99 of 4. Preserve signed measurements. |
+| Continuing acknowledgements | Leave only the acknowledgement pair when consumes stop, then restore the other six series on the next populated refresh. |
+| Mirror | Multiple physical targets and a different destination partition yield eight, then two, then zero, then eight gauge series through stall and recovery, all at `partition="0"`. Stop clears them. Only label zero gains counter deltas. Topic-level errors create no gauges. |
 
-Also cover the following cases.
+### Existing withdrawal and stop checks
 
-- Keep producing timely acknowledgements on one index while withholding consumes beyond five seconds. Require just its two acknowledgement series to remain current. Restore eligible consumes and check that the other six reappear on the next pass.
-- In four table cases, expire exactly one family while refreshing the other three. Check each pair independently through expiry and return. Include a populated window with values 1, 2, 3, 4 and 9 ms, giving p50 of 3 and p99 of 4, to detect swapped or duplicated ranks.
-- Use several physical targets and a different destination partition in mirror mode. Require eight series only at `partition="0"`, then two for acknowledgement-only traffic, zero after full expiry, eight on recovery and zero after stop. Verify counter deltas only at zero. No gauge is created for a topic-level fetch error.
+Use real callbacks, injected clients, controlled warmup and ticker delivery. Pause A's percentile read with `pausedWindowClock` while three partitions have published distinct values. Withhold child cancellation long enough to observe the nil pointer and immediate absence of A's gauges, including partition 2. Check counters throughout the gap.
 
-### Withdrawal and shutdown
+Install B with two partitions while A is still paused. Check absence through warmup, then the 16 distinct B series. Release A, observe its client closing and exercise late populated and empty commits, including a live context and repeated retirement. B's values must remain intact and partition 2 absent. Verify a subsequent B refresh.
 
-1. Install A with three partitions. Publish distinct known pairs, including on 2. Start a real controlled tick and hold its percentile read as described above. Drive `changeDetectedCallback` to completion. Require a nil pointer and no A series immediately, before joining A or installing B. Check counters including partition 2. Keep the gap open for another gather.
-2. Install B with two partitions while A is blocked. Verify absence during warmup, then publish distinct B values on both shared indices. Require all 16 B series and no 2. Release A and observe its client closing. Exercise a late populated and a late empty commit from A, including with a live context to isolate retirement from cancellation. Repeat A retirement. Require unchanged B values and continued absence of 2 after each barrier. Refresh B again with new data.
-3. Cover the other ordering with A's refresh finished before withdrawal and a same-size replacement. Also let two independent monitors publish the same pair in turn. An empty refresh and shutdown of the first must leave the second's value untouched. Check that final retirement releases ownership.
-4. Cancel B through the root without a change callback. Separately cancel a standalone monitor with populated gauges. Hold client close to check removal before return, then release and join. Cover cancellation before startup and during warmup, nil withdrawal, already empty windows, one close per distinct client and no fabricated counter changes.
+Keep coverage for a completed refresh before same-size replacement, two live writers sharing a pair, cancelled commits, missing children, nil withdrawal, prelaunch retirement and early exits. Root cancellation and standalone stop must clear ownership before blocked client close returns. Release all gates, stop timers, retire test publishers and join workers even on failure. Wait on `monitorWG` only after all launches have been registered. Require one close per distinct client and no fabricated counter changes. Parallel tagged tests continue to observe per-monitor state independently of global metrics.
 
-### Commands for implementation
+### Implementation verification
 
-From the repository root set `GOTOOLCHAIN=go1.23.8` for Go and Make. The supplied baseline reports a typecheck failure for golangci-lint v1.64.8 with host Go 1.26.5. These are future verification commands.
+Use `GOTOOLCHAIN=go1.23.8` from the repository root as in the README. Run the focused assignment and adoption cases with `go test -count=1 -run '^(TestPartitionAssignment|TestTopicIdentity|TestTopicManagerCreateResponse|TestTopicManagerCancellation)$' ./pkg/kmon`. Retain the focused `TestQuantileRefresh`, `TestQuantileLifecycle`, `TestProbeMeasurements`, `TestProbeOutage` and `TestFiveSlotOutage` regressions. Include the two quantile groups and `TestKMonLifecycle` alongside the README's repeated race cases.
 
-Run the focused tests and repeat the concurrency cases under the race detector.
+Keep the README's formatting, vet, tagged lint, unit, race and build procedures. Make targets can format files. For live verification use only a ready, exclusively owned three-broker cluster with verified advertised listeners. Preserve the eight cases, nine exact names, cleanup checks after every run, untimed `make all_tests`, three sequential timed processes with median at most 25 seconds and two separate race processes. Use `KMON_TEST_BROKERS` only for the owned seeds.
 
-```sh
-go test -count=1 -run '^(TestQuantileRefresh|TestQuantileLifecycle|TestProbeMeasurements|TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon
-go test -race -count=20 -run '^(TestQuantileRefresh|TestQuantileLifecycle|TestKMonLifecycle|TestMonitorCancellation|TestProbeDeadline|TestProbeDeadlineCancellation|TestFetchRecovery|TestTopicIdentity)$' ./pkg/kmon
-```
-
-Require empty `gofmt -l main.go internal pkg` output. Run `go vet ./...`, `go vet -tags integration ./...`, `golangci-lint run --build-tags integration`, `make unit_tests`, `go test -race -count=1 ./...` and `make build`. Make targets can format files.
-
-Follow the README integration protocol only on a ready, exclusively owned three-broker cluster. Tagged tests create and delete topics. Verify listener ownership and set `KMON_TEST_BROKERS` to the owned advertised seeds. Never assume the default listener or the critic's ports are available. Keep `make all_tests`, three sequential timed runs (median at most 25 seconds), two separate race runs and exact-name cleanup checks per README. The prior single Kafka 4.3.1 run does not establish those results.
-
-For a live cross-check, use a separate run of the README's guarded single-broker stall exercise on an owned Compose deployment with `statsWindowSeconds` set to 5. Record timestamped scrapes before, during and after the pause. Compare the eight stalled children, peer progress and return on fresh traffic. Preserve the restoration watchdog, 25-second pause cap, recovery bound and exact-topic cleanup. The deterministic tests establish exact tick timing and zero visibility independently of scrape phase and network latency.
+Retain the separate guarded single-broker stall exercise on an owned Compose deployment. For the five-second window cross-check, set `statsWindowSeconds` to 5 and record assignments, timestamped scrapes, peer progress and recovery. Preserve the restoration watchdog, 25-second pause cap, 30-second recovery bound and exact-name cleanup. Controlled tests determine exact tick timing and zero visibility.
