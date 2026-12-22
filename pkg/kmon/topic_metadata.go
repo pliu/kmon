@@ -86,6 +86,10 @@ func (tm *TopicManager) getAllBrokers(ctx context.Context, observed topicObserva
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// A failed pass must never enable a fallback to name deletion.
+	if observed.id != (kadm.TopicID{}) {
+		tm.seenTopicID = true
+	}
 	brokers, err := tm.listBrokers(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list brokers: %w", err)
@@ -115,11 +119,17 @@ func (tm *TopicManager) getAllBrokers(ctx context.Context, observed topicObserva
 		if err := validateTopic(name, td); err != nil {
 			return nil, fmt.Errorf("discover brokers: %w", err)
 		}
+		if td.ID != (kadm.TopicID{}) {
+			tm.seenTopicID = true
+		}
 		for _, p := range td.Partitions {
 			for _, id := range p.Replicas {
 				ids.Add(id)
 			}
 		}
+	}
+	if observed.present && observed.id == (kadm.TopicID{}) && tm.seenTopicID {
+		return nil, fmt.Errorf("missing ID for %q on a cluster reporting topic IDs", tm.topicName)
 	}
 	// A newly created topic may only be visible to one of the two brokers.
 	// Don't use conflicting listings to shrink either layout or the applied set.

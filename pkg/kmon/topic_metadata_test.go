@@ -241,6 +241,8 @@ func TestTopicIdentity(t *testing.T) {
 	})
 
 	t.Run("broker discovery", testTopicBrokerDiscovery)
+	t.Run("scheduled replacement", testScheduledReplacement)
+	t.Run("repairs", testTopicRepairs)
 	t.Run("cancellation", testTopicMetadataCancellation)
 }
 
@@ -261,6 +263,8 @@ func testTopicBrokerDiscovery(t *testing.T) {
 		for _, id := range []int32{0, 1, 2} {
 			tm.previousBrokerSet.Add(id)
 		}
+		tm.applied = topicObservation{present: true, id: managed.ID, partitions: 3}
+		tm.appliedBrokers = tm.previousBrokerSet
 		tm.listBrokers = func(context.Context) (kadm.BrokerDetails, error) {
 			return brokers, brokerErr
 		}

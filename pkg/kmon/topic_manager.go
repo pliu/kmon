@@ -22,6 +22,8 @@ type TopicManager struct {
 	reconcileMu             sync.Mutex
 	client                  *kgo.Client
 	admClient               *kadm.Client
+	writes                  kmsg.Requestor
+	deleteByName            func(context.Context, string) (kadm.DeleteTopicResponse, error)
 	listTopics              func(context.Context, ...string) (kadm.TopicDetails, error)
 	listBrokers             func(context.Context) (kadm.BrokerDetails, error)
 	metadataDelay           func(context.Context, time.Duration) error
@@ -30,7 +32,15 @@ type TopicManager struct {
 	previousBrokerSet       *set.Set[int32]
 	changeDetectedCallback  func()
 	doneReconcilingCallback func(int)
-	reconciling             bool
+
+	// Only the serialized pass owns these fields. An accepted create can
+	// advance previousBrokerSet before the new monitor is installed.
+	applied         topicObservation
+	appliedBrokers  *set.Set[int32]
+	seenTopicID     bool
+	reconciling     bool
+	intendedBrokers *set.Set[int32]
+	removalID       kadm.TopicID
 }
 
 func NewTopicManagerFromConfig(cfg *config.KMonConfig) (*TopicManager, error) {
@@ -43,12 +53,13 @@ func NewTopicManagerFromConfig(cfg *config.KMonConfig) (*TopicManager, error) {
 	return &TopicManager{
 		client:                 client,
 		admClient:              admin,
+		writes:                 client,
+		deleteByName:           admin.DeleteTopic,
 		listTopics:             admin.ListTopics,
 		listBrokers:            admin.ListBrokers,
 		metadataDelay:          waitForDelay,
 		topicName:              cfg.ProducerMonitoringTopic,
 		reconciliationInterval: time.Duration(cfg.GetTopicReconciliationFrequencyMin()) * time.Minute,
-		reconciling:            false,
 	}, nil
 }
 
@@ -57,7 +68,10 @@ func (tm *TopicManager) Start(ctx context.Context) {
 
 	ticker := time.NewTicker(tm.reconciliationInterval)
 	defer ticker.Stop()
+	tm.run(ctx, ticker.C)
+}
 
+func (tm *TopicManager) run(ctx context.Context, ticks <-chan time.Time) {
 	for ctx.Err() == nil {
 		if err := tm.maybeReconcileTopic(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -73,7 +87,7 @@ func (tm *TopicManager) Start(ctx context.Context) {
 		case <-ctx.Done():
 			log.Info().Msg("Stopping TopicManager instance")
 			return
-		case <-ticker.C:
+		case <-ticks:
 		}
 	}
 }
@@ -103,33 +117,13 @@ func (tm *TopicManager) maybeReconcileTopic(ctx context.Context) error {
 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, 1*time.Minute)
 	defer timeoutCancel()
 
-	observed, err := tm.observeTopic(timeoutCtx)
-	if err != nil {
-		return err
-	}
-
-	brokerIDs, err := tm.getAllBrokers(timeoutCtx, observed)
-	if err != nil {
-		return err
-	}
-
-	if err := timeoutCtx.Err(); err != nil {
-		return err
-	}
-	if tm.reconciling || observed.partitions != brokerIDs.Len() || !brokerIDs.Equals(tm.previousBrokerSet) {
-		tm.reconciling = true
-		tm.changeDetectedCallback()
-		if err = tm.reconcileTopic(timeoutCtx, brokerIDs); err != nil {
-			return err
+	if err := tm.reconcileTopic(timeoutCtx); err != nil {
+		if ctxErr := timeoutCtx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = fmt.Errorf("%w: %w", err, ctxErr)
 		}
-		if err := timeoutCtx.Err(); err != nil {
-			return err
-		}
-		tm.doneReconcilingCallback(brokerIDs.Len())
-		tm.reconciling = false
+		return fmt.Errorf("reconcile topic %q: %w", tm.topicName, err)
 	}
-
-	return nil
+	return timeoutCtx.Err()
 }
 
 func (tm *TopicManager) createTopic(ctx context.Context, brokerIDs *set.Set[int32]) error {
@@ -147,8 +141,14 @@ func (tm *TopicManager) createTopic(ctx context.Context, brokerIDs *set.Set[int3
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	resp, err := createTopicsRequest.RequestWith(ctx, tm.client)
-	return tm.handleCreateResponse(resp, err, brokerIDs)
+	resp, err := createTopicsRequest.RequestWith(ctx, tm.writes)
+	if err := tm.handleCreateResponse(resp, err, brokerIDs); err != nil {
+		return fmt.Errorf("create: %w", err)
+	}
+	if resp.Topics[0].TopicID != (kadm.TopicID{}) {
+		tm.seenTopicID = true
+	}
+	return ctx.Err()
 }
 
 func (tm *TopicManager) handleCreateResponse(resp *kmsg.CreateTopicsResponse, err error, brokerIDs *set.Set[int32]) error {
@@ -205,22 +205,49 @@ func (tm *TopicManager) generatePartitionAssignment(brokerIDs *set.Set[int32]) [
 	return replicaAssignments
 }
 
-func (tm *TopicManager) reconcileTopic(ctx context.Context, brokerIDs *set.Set[int32]) error {
-	log.Info().Msg("Reconciling topic")
-
+func (tm *TopicManager) deleteTopic(ctx context.Context, id kadm.TopicID) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := tm.admClient.DeleteTopic(ctx, tm.topicName); err != nil {
-		if !errors.Is(err, kerr.UnknownTopicOrPartition) {
+	if id == (kadm.TopicID{}) {
+		if tm.seenTopicID {
+			return errors.New("refusing name deletion after seeing a topic ID")
+		}
+		result, err := tm.deleteByName(ctx, tm.topicName)
+		if err != nil && !errors.Is(err, kerr.UnknownTopicOrPartition) {
 			return err
 		}
+		if result.Err != nil && !errors.Is(result.Err, kerr.UnknownTopicOrPartition) {
+			return result.Err
+		}
+		if result.Topic != tm.topicName {
+			return fmt.Errorf("unexpected deleted topic %q", result.Topic)
+		}
+		return ctx.Err()
 	}
-	if err := tm.waitUntilTopicNoLongerExists(ctx); err != nil {
+
+	req := kmsg.NewDeleteTopicsRequest()
+	req.Version = 6
+	req.Topics = []kmsg.DeleteTopicsRequestTopic{{TopicID: id}}
+	resp, err := req.RequestWith(ctx, tm.writes)
+	if err != nil {
 		return err
 	}
-	if err := tm.createTopic(ctx, brokerIDs); err != nil {
-		return err
+	if resp == nil {
+		return errors.New("missing delete topics response")
 	}
-	return tm.waitUntilTopicExists(ctx)
+	if resp.Version != 6 || len(resp.Topics) != 1 {
+		return fmt.Errorf("unexpected delete response version %d with %d results", resp.Version, len(resp.Topics))
+	}
+	result := resp.Topics[0]
+	if result.TopicID != id || (result.Topic != nil && *result.Topic != tm.topicName) {
+		return fmt.Errorf("unexpected delete response for ID %s", kadm.TopicID(result.TopicID))
+	}
+	switch result.ErrorCode {
+	case 0, kerr.UnknownTopicID.Code, kerr.UnknownTopicOrPartition.Code:
+		// Even an unknown ID says nothing about the current owner of the name.
+		return ctx.Err()
+	default:
+		return fmt.Errorf("delete (code %d): %w", result.ErrorCode, kerr.ErrorForCode(result.ErrorCode))
+	}
 }
