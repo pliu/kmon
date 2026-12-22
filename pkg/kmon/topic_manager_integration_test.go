@@ -4,65 +4,56 @@ package kmon
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
-	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
 )
 
-func setupTopicManager(t *testing.T, topic string) (*TopicManager, context.Context) {
-	ctx := context.Background()
-	cfg := &config.KMonConfig{
-		ProducerMonitoringTopic: topic,
-		ProducerKafkaConfig: &config.KafkaConfig{
-			SeedBrokers: []string{"localhost:10000"},
-		},
-	}
-
-	tm, err := NewTopicManagerFromConfig(cfg)
-	require.NoError(t, err)
-	tm.changeDetectedCallback = func() {}
-	tm.doneReconcilingCallback = func(i int) {}
-
-	t.Cleanup(func() {
-		_, _ = tm.admClient.DeleteTopics(ctx, topic)
-		tm.admClient.Close()
-	})
-
-	return tm, ctx
-}
-
 func TestTopicManagerMaybeReconcileTopicNoTopic(t *testing.T) {
-	topic := "kmon-create"
-	tm, ctx := setupTopicManager(t, topic)
-
-	_, _ = tm.admClient.DeleteTopics(ctx, topic)
-	tm.waitUntilTopicNoLongerExists(ctx)
-
-	require.NoError(t, tm.maybeReconcileTopic(ctx))
-
-	numPartitions, err := tm.getTopicNumPartitions(ctx)
-	require.NoError(t, err)
-	require.Equal(t, 3, numPartitions)
+	t.Parallel()
+	f := newIntegrationFixture(t, "missing")
+	checkDirectReconciliation(t, f)
 }
 
 func TestTopicManagerMaybeReconcileTopicIncorrectTopic(t *testing.T) {
-	topic := "kmon-incorrect"
-	tm, ctx := setupTopicManager(t, topic)
+	t.Parallel()
+	f := newIntegrationFixture(t, "incorrect")
+	require.NoError(t, f.createInitial(1, 1))
+	checkDirectReconciliation(t, f)
+}
 
-	_, _ = tm.admClient.DeleteTopics(ctx, topic)
-	tm.waitUntilTopicNoLongerExists(ctx)
-
-	_, err := tm.admClient.CreateTopics(context.Background(), 1, 1, nil, topic)
+func checkDirectReconciliation(t *testing.T, f *integrationFixture) {
+	t.Helper()
+	tm, err := NewTopicManagerFromConfig(f.config())
 	require.NoError(t, err)
-	tm.waitUntilTopicExists(ctx)
+	t.Cleanup(func() {
+		f.cancel()
+		tm.admClient.Close()
+	})
+	tm.changeDetectedCallback = func() {}
+	tm.doneReconcilingCallback = func(int) {}
 
-	numPartitions, err := tm.getTopicNumPartitions(ctx)
+	before := f.last
+	p := f.phase(f.work, "direct reconciliation", 12*time.Second)
+	defer p.cancel()
+	t.Logf("%s before reconciliation: %s", f.topic, p.observed)
+	f.owned = true
+	if err := tm.maybeReconcileTopic(p.ctx); err != nil {
+		p.lastErr = err
+		require.NoError(t, p.failure("successful reconciliation", err))
+	}
+	require.NoError(t, p.ready(3, 1, before.ID))
+	layout := p.observed
+	err = p.read("manager partition count 3", func(ctx context.Context) (bool, error) {
+		count, err := tm.getTopicNumPartitions(ctx)
+		if err != nil {
+			return false, err
+		}
+		p.observed = fmt.Sprintf("%s manager count=%d", layout, count)
+		return count == 3, nil
+	})
 	require.NoError(t, err)
-	require.Equal(t, 1, numPartitions)
-
-	require.NoError(t, tm.maybeReconcileTopic(ctx))
-	numPartitions, err = tm.getTopicNumPartitions(ctx)
-	require.NoError(t, err)
-	require.Equal(t, 3, numPartitions)
+	t.Logf("%s after reconciliation: %s", f.topic, p.observed)
 }
