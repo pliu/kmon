@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/pliu/kmon/internal/stats"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -388,6 +391,76 @@ func (f *integrationFixture) createInitial(partitions, replicas int) error {
 		return err
 	}
 	return p.ready(partitions, replicas, kadm.TopicID{})
+}
+
+type monitorObservation struct {
+	uuid         string
+	mirror       bool
+	partitions   int
+	keys         map[string][]int
+	counts       map[string]map[int]int
+	samplesReady bool
+}
+
+func (o monitorObservation) String() string {
+	if o.keys == nil {
+		return "monitor=nil"
+	}
+	return fmt.Sprintf("UUID=%q mirror=%t partitions=%d keys=%v counts=%v",
+		o.uuid, o.mirror, o.partitions, o.keys, o.counts)
+}
+
+func observeMonitor(m *Monitor, partitions int, mirror bool) (monitorObservation, error) {
+	if m == nil {
+		return monitorObservation{}, nil
+	}
+	o := monitorObservation{
+		uuid: m.instanceUUID, mirror: m.isMirror, partitions: m.partitions,
+		keys: make(map[string][]int), counts: make(map[string]map[int]int),
+	}
+	families := map[string]map[int]*stats.Stats{
+		"producerAckStats": m.producerAckStats, "p2bStats": m.p2bStats,
+		"b2cStats": m.b2cStats, "e2eStats": m.e2eStats,
+	}
+	for name, family := range families {
+		o.keys[name] = slices.Sorted(maps.Keys(family))
+	}
+	if o.uuid == "" || o.mirror != mirror || o.partitions != partitions {
+		return o, fmt.Errorf("expected nonempty UUID, mirror=%t and %d physical partitions", mirror, partitions)
+	}
+	indices := partitions
+	if mirror {
+		indices = 1
+	}
+	for name, family := range families {
+		for i := range indices {
+			s, ok := family[i]
+			if !ok {
+				return o, fmt.Errorf("missing %s[%d]", name, i)
+			}
+			if s == nil {
+				return o, fmt.Errorf("nil %s[%d]", name, i)
+			}
+		}
+		if len(family) != indices {
+			return o, fmt.Errorf("unexpected keys in %s: %v", name, o.keys[name])
+		}
+	}
+
+	// Read every length even when one window is empty, so diagnostics
+	// describe one complete pass over this instance.
+	o.samplesReady = true
+	for name, family := range families {
+		o.counts[name] = make(map[int]int, indices)
+		for i, s := range family {
+			n := s.Len()
+			o.counts[name][i] = n
+			if n == 0 {
+				o.samplesReady = false
+			}
+		}
+	}
+	return o, nil
 }
 
 // Retain the existing sample delays until the sample checks are migrated.

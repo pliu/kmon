@@ -2,14 +2,10 @@ package kmon
 
 import (
 	"context"
-	"fmt"
-	"math/rand"
 	"strconv"
 	"testing"
 	"time"
 
-	"github.com/benbjohnson/clock"
-	"github.com/pliu/kmon/internal/stats"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -29,126 +25,37 @@ func (m *MockKgoClient) PollFetches(ctx context.Context) kgo.Fetches {
 func (m *MockKgoClient) Close() {}
 
 func TestHandleConsumedRecord(t *testing.T) {
-	// Create a Monitor instance with mock clients
-	partitions := 3
-	numMsgs := 400
-	m := NewMonitorWithClients(&MockKgoClient{}, "", &MockKgoClient{}, "test-uuid", partitions, time.Duration(1), time.Duration(5)*time.Minute, false)
-
-	// Create a stats object to record the latency of the handleConsumedRecord function
-	handleConsumedRecordStats := stats.NewStatsWithClock(1*time.Second, clock.NewMock())
-
-	// Handle multiple records for multiple partitions
-	for p := range partitions {
-		for range numMsgs {
-			latency := time.Duration(rand.Intn(1000)) * time.Millisecond
-			sentAt := time.Now().Add(-latency)
-			record := &kgo.Record{
-				Key:       []byte("test-uuid"),
-				Value:     []byte(fmt.Sprintf("%d", sentAt.UnixNano())),
-				Partition: int32(p),
-			}
-			start := time.Now()
-			m.handleConsumedRecord(record, start)
-			handleConsumedRecordStats.Add(time.Since(start).Nanoseconds())
-		}
-	}
-
-	// Check if the E2E latency metric has been updated for each partition
-	for partition := range partitions {
-		require.Equal(t, m.e2eStats[partition].Len(), numMsgs)
-		require.Equal(t, m.b2cStats[partition].Len(), numMsgs)
-		require.Equal(t, m.p2bStats[partition].Len(), numMsgs)
-	}
-
-	// Print the stats of the handleConsumedRecord function
-	avg, ok := handleConsumedRecordStats.Average()
-	require.True(t, ok)
-	percentiles, ok := handleConsumedRecordStats.Percentile([]float64{50, 99})
-	require.True(t, ok)
-	t.Logf("Average latency: %.2fns", avg)
-	t.Logf("Median latency: %dns", percentiles[0])
-	t.Logf("p99 latency: %dns", percentiles[1])
-
-	unusedTime := time.Now()
-	for p := range partitions {
-		for range numMsgs {
-			latency := time.Duration(rand.Intn(1000)) * time.Millisecond
-			sentAt := time.Now().Add(-latency)
-			record := &kgo.Record{
-				Key:       []byte("test-uuid2"),
-				Value:     []byte(fmt.Sprintf("%d", sentAt.UnixNano())),
-				Partition: int32(p),
-			}
-			m.handleConsumedRecord(record, unusedTime)
-		}
-	}
-
-	for partition := range partitions {
-		require.Equal(t, m.e2eStats[partition].Len(), numMsgs)
-		require.Equal(t, m.b2cStats[partition].Len(), numMsgs)
-		require.Equal(t, m.p2bStats[partition].Len(), numMsgs)
-	}
+	testHandleConsumedRecord(t, false)
 }
 
 func TestHandleConsumedRecordMirrored(t *testing.T) {
-	// Create a Monitor instance with mock clients
-	partitions := 3
-	numMsgs := 400
-	m := NewMonitorWithClients(&MockKgoClient{}, "", &MockKgoClient{}, "test-uuid", partitions, time.Duration(1), time.Duration(5)*time.Minute, true)
+	testHandleConsumedRecord(t, true)
+}
 
-	// Create a stats object to record the latency of the handleConsumedRecord function
-	handleConsumedRecordStats := stats.NewStatsWithClock(1*time.Second, clock.NewMock())
+func testHandleConsumedRecord(t *testing.T, mirror bool) {
+	t.Helper()
+	const partitions, messages = 3, 400
+	m := NewMonitorWithClients(&MockKgoClient{}, "", &MockKgoClient{}, "test-uuid", partitions, time.Second, 5*time.Minute, mirror)
+	require.Equal(t, mirror, m.isMirror)
+	before := readMeasurementCounts(t)
 
-	// Handle multiple records for multiple partitions
-	for p := range partitions {
-		for range numMsgs {
-			latency := time.Duration(rand.Intn(1000)) * time.Millisecond
-			sentAt := time.Now().Add(-latency)
-			record := &kgo.Record{
-				Key:       []byte("test-uuid"),
-				Value:     []byte(fmt.Sprintf("%d", sentAt.UnixNano())),
-				Partition: int32(p),
+	sent := time.Unix(1_700_000_000, 0)
+	for _, key := range []string{m.instanceUUID, "foreign-uuid"} {
+		for p := range partitions {
+			for range messages {
+				record := &kgo.Record{
+					Key:       []byte(key),
+					Value:     strconv.AppendInt(nil, sent.UnixNano(), 10),
+					Partition: int32(p),
+					Timestamp: sent.Add(time.Millisecond),
+				}
+				m.handleConsumedRecord(record, sent.Add(3*time.Millisecond))
+				sent = sent.Add(10 * time.Millisecond)
 			}
-			start := time.Now()
-			m.handleConsumedRecord(record, start)
-			handleConsumedRecordStats.Add(time.Since(start).Nanoseconds())
 		}
+
+		before.check(t, m, [3]int{}, [3]int{}, [3]int{messages, messages, messages})
 	}
-
-	// Check if the E2E latency metric has been updated for each partition
-	require.Equal(t, len(m.e2eStats), 1)
-	require.Equal(t, len(m.b2cStats), 1)
-	require.Equal(t, len(m.p2bStats), 1)
-	require.Equal(t, m.e2eStats[0].Len(), partitions*numMsgs)
-	require.Equal(t, m.b2cStats[0].Len(), partitions*numMsgs)
-	require.Equal(t, m.p2bStats[0].Len(), partitions*numMsgs)
-
-	// Print the stats of the handleConsumedRecord function
-	avg, ok := handleConsumedRecordStats.Average()
-	require.True(t, ok)
-	percentiles, ok := handleConsumedRecordStats.Percentile([]float64{50, 99})
-	require.True(t, ok)
-	t.Logf("Average latency: %.2fns", avg)
-	t.Logf("Median latency: %dns", percentiles[0])
-	t.Logf("p99 latency: %dns", percentiles[1])
-
-	unusedTime := time.Now()
-	for p := range partitions {
-		for range numMsgs {
-			latency := time.Duration(rand.Intn(1000)) * time.Millisecond
-			sentAt := time.Now().Add(-latency)
-			record := &kgo.Record{
-				Key:       []byte("test-uuid2"),
-				Value:     []byte(fmt.Sprintf("%d", sentAt.UnixNano())),
-				Partition: int32(p),
-			}
-			m.handleConsumedRecord(record, unusedTime)
-		}
-	}
-
-	require.Equal(t, m.e2eStats[0].Len(), partitions*numMsgs)
-	require.Equal(t, m.b2cStats[0].Len(), partitions*numMsgs)
-	require.Equal(t, m.p2bStats[0].Len(), partitions*numMsgs)
 }
 
 func TestPublishProbeBatch(t *testing.T) {
