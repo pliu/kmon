@@ -10,8 +10,13 @@ import (
 // track managed candidates and permanently retired Kafka IDs.
 type topicIDs struct {
 	supported  atomic.Bool
-	candidates map[kadm.TopicID]bool
+	candidates map[kadm.TopicID]candidate
 	retired    map[kadm.TopicID]bool
+}
+
+// An earlier sighting can be stale, but metadata cannot prove ID ordering.
+type candidate struct {
+	predatesInstall bool
 }
 
 func (ids *topicIDs) noteSupport(id kadm.TopicID) {
@@ -29,13 +34,21 @@ func (ids *topicIDs) isRetired(id kadm.TopicID) bool {
 }
 
 func (ids *topicIDs) rememberCandidate(id kadm.TopicID) {
-	if id == (kadm.TopicID{}) {
+	if id == (kadm.TopicID{}) || ids.isRetired(id) {
 		return
 	}
 	if ids.candidates == nil {
-		ids.candidates = make(map[kadm.TopicID]bool)
+		ids.candidates = make(map[kadm.TopicID]candidate)
 	}
-	ids.candidates[id] = true
+	if _, seen := ids.candidates[id]; !seen {
+		ids.candidates[id] = candidate{}
+	}
+}
+
+func (ids *topicIDs) installed(current kadm.TopicID) {
+	for id := range ids.candidates {
+		ids.candidates[id] = candidate{predatesInstall: id != current}
+	}
 }
 
 // Only a successful controller write proves that every earlier incarnation

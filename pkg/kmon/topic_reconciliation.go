@@ -161,6 +161,12 @@ func (tm *TopicManager) confirmChange(ctx context.Context, obs topicObservation,
 			return topicObservation{}, false, errors.New("broker set changed during confirmation")
 		}
 	}
+	// An entire confirmation can replay a short-lived predecessor.
+	// Recheck it after the final listing before withdrawing the monitor.
+	if tm.ids.candidates[obs.id].predatesInstall {
+		next, err := tm.nextTopicObservation(ctx, true)
+		return next, next == obs, err
+	}
 	if remove && obs.id == (kadm.TopicID{}) {
 		// Kafka cannot fence a legacy name deletion. Recheck the exact
 		// name after broker discovery, before withdrawing.
@@ -176,6 +182,7 @@ func (tm *TopicManager) installTopic(obs topicObservation, brokers *set.Set[int3
 	if tm.applied.id != obs.id {
 		tm.ids.retire(tm.applied.id)
 	}
+	tm.ids.installed(obs.id)
 	tm.applied, tm.appliedBrokers = obs, brokers
 	tm.previousBrokerSet = brokers
 	tm.pending = nil

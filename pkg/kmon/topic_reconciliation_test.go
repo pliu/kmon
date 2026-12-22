@@ -360,6 +360,21 @@ func testTopicRepairs(t *testing.T) {
 		require.Equal(t, []string{"withdraw", "create", "install 2"}, s.events)
 	})
 
+	t.Run("brief intermediate ID must survive a fresh check after adoption", func(t *testing.T) {
+		s := running(t, a)
+		s.see(b, 2)
+		s.see(c, 5)
+		require.NoError(t, s.pass(t, ctx))
+
+		// Both listings and the five named reads come from lagging brokers.
+		s.see(b, 5)
+		s.see(c, 1)
+		require.NoError(t, s.pass(t, ctx))
+		require.Equal(t, idC, s.tm.applied.id)
+		require.Equal(t, []string{"withdraw", "install 2"}, s.events)
+		require.Empty(t, s.requests)
+	})
+
 	t.Run("adoption cannot revert to the previous installed ID", func(t *testing.T) {
 		s := running(t, a)
 		s.see(b, 5)
