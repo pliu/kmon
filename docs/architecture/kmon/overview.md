@@ -1,72 +1,64 @@
-# Measuring the healthy partitions during a broker outage
+# Fast, isolated Kafka integration tests for kmon
 
-Once monitoring has started, every sampling tick must reach every partition. A broker that stops acknowledging probes can use **at most 64 pending probes** on a three-broker cluster. Each admitted probe gets **five seconds** to receive an acknowledgement. When a partition runs out of space, kmon counts the missed probe immediately and continues the batch.
+The full `pkg/kmon` binary built with the `integration` tag must exercise all five Kafka cases and the ordinary tests. On a ready, isolated three-broker cp-kafka 7.8.0 cluster, the target is **a median of at most 25 seconds across three uncached runs** with Go 1.23.8 on comparable hardware. Two more full runs under the race detector must pass without races, hangs or skips.
 
 ## Modules
 
-These are responsibilities within the existing Go module `github.com/pliu/kmon`. Keep the current packages and dependencies.
+Keep the Go module `github.com/pliu/kmon`, package layout, public interfaces and pinned dependencies. These documents describe the resulting system, including the existing protection against stalled partitions.
 
-| Read in order | Source | Design scope |
-| --- | --- | --- |
-| [Service and topic lifecycle](modules/service.md) | `main.go`, `pkg/config`, `pkg/kmon/kmon.go`, `topic_manager.go`, `internal/set` | Existing startup, ownership and replacement boundaries |
-| [Kafka clients](modules/kafka.md) | `pkg/clients/kafka.go` and monitor construction | Producer-only buffer and timeout settings |
-| [Monitor](modules/monitor.md) | `pkg/kmon/monitor.go` and private publishing helpers in the same package | Admission, partition workers, outcomes, recovery and cancellation |
-| [Measurements](modules/measurements.md) | Consumer and quantile paths in `monitor.go`, `metrics.go`, `internal/stats`, `internal/ring`, `internal/sorted_list` | Exclude failed deliveries and preserve existing measurements |
-| [Monitor tests](modules/monitor-tests.md) | `pkg/kmon/monitor_test.go` and adjacent test files | Deterministic outage, recovery, compatibility and race checks |
+| Module | Location and responsibility |
+| --- | --- |
+| [Service and topic lifecycle](modules/service.md) | `main.go`, `pkg/config`, `pkg/kmon/kmon.go`, `topic_manager.go`, `internal/set`. Reconcile topics, publish replacements safely and make shutdown observable. |
+| [Kafka clients](modules/kafka.md) | `pkg/clients/kafka.go` and `pkg/kmon/probe_policy.go`. Keep client ownership, buffer limits and delivery options. |
+| [Monitor](modules/monitor.md) | `pkg/kmon/monitor.go` and `publisher.go`. Keep the real warmup, independent partition workers, deadlines and shutdown. |
+| [Measurements](modules/measurements.md) | `pkg/kmon/measurements.go`, `monitor.go`, `metrics.go` and `internal` statistics packages. Correlate results, filter late copies and expose latency. |
+| [Monitor tests](modules/monitor-tests.md) | Kafka-free tests in `pkg/kmon`. Preserve deterministic outage, recovery, delivery and cancellation coverage. |
+| [Integration harness](modules/integration-harness.md) | Shared tagged test helpers in `pkg/kmon`. Own each case's cluster access, topic, bounded observations and cleanup. |
+| [Kafka integration cases](modules/integration-tests.md) | The three existing `*_integration_test.go` case files. Verify automatic recovery, both monitor modes and both direct reconciliations. |
 
 ## Interactions
 
-`KMon` creates a monitor for a fixed partition count after topic reconciliation. Each monitor owns its own UUID, clients, pending work and statistics. The diagram shows the new publishing path for one monitor. Each partition has its own worker and capacity, even when metrics are aggregated.
+The tagged cases run as parallel top-level Go tests. Each creates its own clients and unique topic on the selected cluster. The harness observes Kafka through an independent admin client. For sample checks it reads the specific monitor's statistics. Process-wide metrics have overlapping partition labels across tests and monitor lifetimes.
 
 ```mermaid
 flowchart TD
-    M[Monitor] -->|batch| W[Partition workers]
-    W --> K[Shared producer]
-    K -->|callback| D[Probe outcome]
-    M -->|rejection or deadline| D
-    C[Consumer] -->|matching record| D
-    D --> S[Statistics and counters]
+    T[One parallel case] --> A[Case admin]
+    T --> K[KMon or direct manager]
+    K -->|reconcile| Q[Owned Kafka topic]
+    K -->|KMon publishes| M[Monitor]
+    T -->|standalone cases| M
+    A -->|observe or change| Q
+    M <-->|produce and fetch| Q
+    M --> S[Local statistics]
+    S -->|readiness| T
 ```
 
-The producer callback, the deadline and the consumer can run in any order. The monitor makes one delivery decision per probe. Only the Kafka callback releases a submitted probe's capacity while the monitor is running. This distinction prevents slow Kafka cleanup from moving the backlog out of sight.
+The service case exercises three reconciliations that create a topic. Each spends about two seconds in the existing metadata checks even with immediate broker responses. Startup and final sampling each include three seconds of warmup. Together these waits account for about twelve seconds before ticker alignment, Kafka requests, sample arrival, unit work and cleanup. The other four cases can progress during those waits.
+
+A successful deletion can be followed immediately by recreation. The test identifies the replacement using the topic ID and monitor UUID, without requiring the observer to catch the missing topic. The later fault deliberately deletes and recreates the topic **with four partitions**, verifies it in Kafka, then lets the running manager correct it.
 
 ## Behavior
 
-### Baseline and evidence
+### What changes
 
-The current `Monitor.publishProbeBatch` calls `Produce` serially. Although acknowledgements arrive asynchronously, the call itself waits for buffer space. In the pinned franz-go v1.19.5, `pkg/kgo/config.go` defaults to 10,000 buffered records, effectively unlimited record retries and no record delivery timeout. `pkg/kgo/producer.go` waits inside `Produce` at capacity. The current factory sets no limits of its own. One unacknowledged record every 10 ms can occupy 10,000 slots in about 100 seconds. The next blocked call prevents the sampler from reaching other partitions or later ticks.
+The five individual baseline times sum to 91.3 seconds, including 72 seconds of fixed test sleeps. The reported parallel polling experiment took 17.51 and 17.37 seconds for the full binary. It changed the fault setup and retained the unsafe monitor read implicated in four race reports. None of those observations qualifies as an acceptance run.
 
-This explains the critique's exact 10,000-record stop and the five-slot reproduction. Those are reported observations. Source inspection and local baseline checks establish the mechanism, without rerunning a live broker outage. No elapsed-time extrapolation is an acceptance test.
+Replace fixed test delays, redundant setup deletions, shared topic names and unchecked admin results with the [harness contracts](modules/integration-harness.md). Before startup, only `TestKMonIntegration` sets its manager's interval to **three seconds**. Preserve the three-second `Monitor.Start` warmup on every start, the production reconciliation interval, consistency checks and live retry delay. Synchronize monitor publication, serialize changes to the managed topic during fault setup and let cancellation interrupt manager waits. Keep asynchronous replacement and the existing HTTP shutdown sequence.
 
-### Required change
+Between reconciliations each physical partition still has its own pending limit. On three partitions each may hold 64 probes. A full partition rejects immediately. The five-second delivery budget starts at admission. Failed probes cannot add successful latency samples. Healthy partitions continue sampling and the stalled partition can recover under the same UUID. Keep the wire format, mirror behavior, configuration, CLI, metric names, labels, fetch-error accounting, percentile calculations and build targets.
 
-| Situation | Observable result |
-| --- | --- |
-| All partitions responsive | One probe per source partition per batch, including warmup. Existing UUID key, decimal send timestamp, latency units and mirror aggregation continue. |
-| One partition stops responding | Its pending count stays bounded. Its failure counter rises on rejection or expiry. Each other partition continues to acknowledge and consume throughout the outage. |
-| Kafka returns a late result | A timed-out attempt cannot add an acknowledgement sample or count twice. A copy fetched from Kafka cannot become a fresh latency observation. |
-| Broker returns | As the client releases old records, ordinary later ticks send fresh probes with the same monitor and UUID. No replay of cached sampling ticks. |
-| Monitor context ends | Stop scheduling, cancel blocked calls, join monitor work and close each owned client once. |
+### How to measure acceptance
 
-In **README.md**, document the per-partition formula and three-broker example, the five-second budget from admission, failure accounting, buffer release on callback, late-record handling and automatic recovery. Explain that in ordinary mode an increasing `kmon_produce_message_failure_count{partition="2"}` with flat successes on partition 2 and increasing successes elsewhere identifies the affected partition. Overload and producer errors also increment that counter. Mirror mode reports the combined label `"0"`. A partition number does not identify a stable broker across reconciliations. Old quantile gauges can retain their last value.
+Document this procedure in the README testing section along with the broker override, default, destructive topic operations, isolation requirement and cleanup. Retain its existing outage guidance, Kafka-free commands and Compose instructions. Use the following environment for the implementation checks.
 
-The scope is an already running monitor with reachable peers and an unchanged topology. Keep topic creation and deletion, startup while brokers are down, configuration parsing, flags, HTTP behavior, broker assignment, fetch-error accounting, empty-window gauges, percentile definitions and build tooling as they are. No new settings, metric series, labels or dependencies are needed.
+1. Set `GOTOOLCHAIN=go1.23.8` for Go and Make commands. Use an exclusively owned, ready three-broker `confluentinc/cp-kafka:7.8.0` cluster with reachable advertised listeners and working topic creation and deletion. Record host, architecture, parallelism, Go version and cluster setup. The reference platform is darwin/arm64. Compose exposes `localhost:10000` through `localhost:10002`. Use `make start_kafka` and `make stop_kafka` only for a cluster owned by the run.
+2. Set `KMON_TEST_BROKERS` in the invoking environment, for example `localhost:24000,localhost:24001,localhost:24002` for an isolated cluster advertising those ports. Confirm broker readiness before timing. Do not use a shared cluster. Keep the cluster up across runs.
+3. Compile once outside the checkout with `go test -c -tags integration -cover -o "$TMPDIR/kmon.test" ./pkg/kmon` using a private temporary directory for `TMPDIR`. Run `/usr/bin/time -p "$TMPDIR/kmon.test" -test.v -test.count=1 -test.parallel=5 -test.timeout=2m` **three times sequentially**, each as a fresh process. Use the same flags and machine for all three. No test filter, short mode, result cache, source edits or separately timed subsets. Include all test setup, polling, unit work and cleanup in each real elapsed time. Exclude compilation and cluster startup.
+4. Record all three wall times and the middle value after sorting. All three runs must pass, show the five named cases and the ordinary tests, and leave no test topics. A failed or skipped case invalidates the run. Do not discard slow successes or substitute a sum of test durations. If the median exceeds 25 seconds, report it as unmet, use phase diagnostics to locate the delay and repeat the full protocol after changes.
+5. Build `go test -c -race -tags integration -o "$TMPDIR/kmon-race.test" ./pkg/kmon`. Run `"$TMPDIR/kmon-race.test" -test.v -test.count=1 -test.parallel=5 -test.timeout=2m` **twice** in separate processes with the same cluster and complete case set. Record both outcomes. Any race report, suppressed race, panic, skip, timeout, failed cleanup or nonzero exit fails verification. Race durations are separate from the median.
 
-### Verification and conventions
+### Regression checks
 
-Use Go 1.23.8 as declared in `go.mod`. Follow the repository's package-local tests with `testify/require`. Keep integration tests behind the `integration` tag. Ignore source TODOs and avoid Git commands.
+For changed code check `gofmt -l main.go internal pkg`, `go vet ./...`, `go vet -tags integration ./...`, `go test -count=1 -cover ./...` and `go test -race -count=1 ./...`. Keep [focused concurrency coverage](modules/monitor-tests.md). Check `golangci-lint run --build-tags integration` explicitly. The supplied baseline reported 12 tagged `errcheck` findings. Resolve the ignored results in the integration paths without suppressing checks.
 
-| Purpose | Command |
-| --- | --- |
-| Non-writing format check | `gofmt -l main.go internal pkg` |
-| Default tests and coverage | `go test -v -count=1 -cover ./...` |
-| Concurrency checks | `go test -race -count=1 ./...` |
-| Static checks | `go vet ./...` and `go vet -tags integration ./...` |
-| Build without a checkout artifact | `go build -o /dev/null .` |
-| Project targets | `make unit_tests`, `make build` and, on an isolated cluster only, `make all_tests` |
-
-The unmodified checkout passed the format check, untagged tests, untagged race run, both vet commands and the direct build. Coverage was 17.0% for `pkg/kmon`. The other packages had no tests. The existing untagged suite has no sustained outage scenario. The [new checks](modules/monitor-tests.md) are implementation requirements.
-
-The Makefile runs `go fmt` before lint and gates both test targets and the build on lint. I reproduced the type-check failure with Go 1.26.5 and golangci-lint v1.64.8 built with Go 1.25.1. Untagged lint and race tests passed with `GOTOOLCHAIN=go1.23.8`. Use `GOTOOLCHAIN=go1.23.8 make unit_tests` or the equivalent prefix for other Make targets. A separate lint run with `--build-tags integration` reported 12 existing `errcheck` findings here, compared with 10 in the critique. The Makefile does not lint with that tag.
-
-The integration suite creates and deletes fixed topics on `localhost:10000`. Run it only with a disposable, exclusively owned three-node cluster. The Compose targets are `make start_kafka` and `make stop_kafka`. No live Kafka tests were run during planning.
+`make unit_tests` and `make build` include formatting and untagged lint. `make all_tests` adds the integration tag to the test command and must inherit the isolated broker setting. The supplied default Go 1.26.5 and golangci-lint v1.64.8 combination failed before tests ran. Use the module toolchain above. Make target timings include other work and do not measure the binary target. The timings and race passes requested here remain implementation checks.

@@ -2,59 +2,63 @@
 
 ## Responsibility
 
-The monitor correlates producer outcomes with fetched records. Only a timely acknowledgement contributes to producer latency. A failed probe must never enter a new latency window through a late callback or a Kafka fetch. Keep current measurement units, keys, aggregation and exports.
+Correlate producer delivery with fetched records. A failed probe must never enter a new latency window through a late callback or Kafka copy. Keep current units, keys, aggregation, exports and monitor-local statistics.
 
 ## Interface
 
 | Boundary | Contract |
 | --- | --- |
-| Kafka record | Existing producer topic, explicit source partition, monitor UUID bytes as key and a base-10 Unix nanosecond send timestamp as value. Preserve this format in both modes. |
-| Producer result | Use the captured source partition, original send time, decision time and error. Store the delivery decision before exposing a sample. |
-| `handleConsumedRecord(record, consumeTime)` | Check the UUID and parse the signed 64-bit timestamp as today. Ignore foreign keys and malformed values. The consumer takes one local time for a returned fetch batch. |
-| Statistics | Keep `producerAckStats`, `p2bStats`, `b2cStats` and `e2eStats`. Normal mode uses a separate entry for each partition. Mirror mode has only index zero. |
-| Prometheus | Keep the process-wide vectors in `pkg/kmon/metrics.go` and their decimal `partition` labels. Gauges also have a `quantile` label of `p50` or `p99`. |
+| Kafka record | Producer topic, explicit physical partition, monitor UUID bytes as key and base-10 Unix nanosecond send timestamp as value. |
+| Producer result | Use the captured source partition, actual send time, decision time and error. Decide the outcome before exposing a sample. |
+| `handleConsumedRecord(record, consumeTime)` | Check UUID equality and parse a signed 64-bit timestamp. Ignore other UUIDs and malformed values. Take one local consume time per returned fetch batch. |
+| `producerAckStats`, `p2bStats`, `b2cStats` and `e2eStats` | Separate maps of `*stats.Stats` allocated for each monitor. Normal mode has one entry per partition. Mirror mode has only key zero in each map. |
+| `metrics.go` | Preserve process-wide Prometheus vectors with decimal `partition` labels. Gauges include a `quantile` label of `p50` or `p99`. |
 
 ## Interactions
 
-**Physical partition** selects the worker, admission count and reservation to release. **Measurement partition** selects statistics, counters and the lookup for fetched probes. In normal mode these are the same. In mirror mode the measurement partition is always zero, including for produce failures. Mirror copies can land on a different destination partition.
+The **physical partition** selects the worker, pending limit and reservation to return. The **measurement partition** selects the statistics, probe counters and correlation state. In normal mode these coincide. Mirror mode maps probe outcomes and valid fetched records to zero even if source and destination partitions differ.
 
-Use the existing UUID and timestamp to match a fetch with the original attempt, scoped to the measurement partition. Make the wire timestamp unique within that scope. Under the monitor lock allocate the current Unix nanoseconds, advancing to one nanosecond past the previous issued value if the clock reading repeats or moves backward. Retain the actual monotonic send instant separately for acknowledgement duration. The correction preserves the decimal format and avoids ambiguity when two source partitions share a mirror label. A wall-clock step can still distort wall-time measurements.
+In `probeMeasurements.register` allocate a wire timestamp unique within the measurement partition. Use the greater of the current Unix nanoseconds and the minimum next timestamp, initially the minimum signed 64-bit value. Advance the minimum to the issued value plus one. Keep the actual monotonic send instant separately for acknowledgement duration. This disambiguates simultaneous sends in mirror mode and repeated wall times. Wall-clock steps can still distort wall-time latency.
 
-Before calling Kafka, install the attempt under that timestamp. Finalize its outcome and remove or invalidate the lookup atomically with respect to fetches. The consumer only retains the two times needed for a pending observation, never a client-owned record or fetch buffer.
+Install the active attempt before submission. Serialize registration, decisions, fetch eligibility and removal with `Monitor.mu`. For a pending observation retain just the broker and consumption times. Never retain a client-owned fetch buffer. Statistics map membership and UUID remain fixed after construction, so the [harness](integration-harness.md) can inspect a published instance using each `Stats.Len` under its own lock.
 
 ## Behavior
 
-### Fetch eligibility
+### Eligible fetches
 
-| State after UUID and timestamp checks | Action |
+| State after UUID and value checks | Action |
 | --- | --- |
-| Active attempt waiting for a callback | If the deadline has passed, settle expiry. Otherwise hold the first fetch's broker and consume times without changing any metric. |
-| Expired attempt still holding a slot | Ignore the fetch. This lookup stays live until the first callback or shutdown. |
-| Timely acknowledgement with a held fetch | Publish that observation once using the original fetch times. Remove the active lookup. |
-| Timely acknowledgement before fetch | Remove the active lookup. A later ordinary matching fetch follows the existing measurement path. |
-| Producer failure or expiry | Discard any held observation. Keep the failed identity excluded, including when a later callback reports success. |
-| Failed identity already retired from the active set | Ignore any copy. Do not increment a second failure. |
-| Other valid record for this instance | Preserve the current consume behavior, including records acknowledged promptly but consumed more than five seconds later. |
+| Active pending attempt | Check deadline and shutdown. If still eligible, hold only the first fetch's times and emit nothing yet. |
+| Expired attempt still holding a slot | Ignore the fetch. Retain identification until callback or shutdown. |
+| Timely acknowledgement with held fetch | Publish the observation once using the original fetch times. Remove the active identity. |
+| Timely acknowledgement before fetch | Remove the active identity. A later valid fetch follows the ordinary path. |
+| Submission error or expiry | Discard the held observation. Exclude subsequent copies, even after a late success. |
+| Timestamp in failed history or covered by its cutoff | Ignore the copy without a second failure. |
+| Other valid matching record | Record consumption, including a timely success fetched more than five seconds after sending. |
 
-The deadline governs **producer delivery**. Applying an unconditional five-second age filter to fetches would erase valid high mirror latency. The existing direct consumer tests also supply valid matching records independently of a producer.
+The five-second limit governs producer delivery. Applying it to fetch age would censor valid high mirror latency and break direct handling of independently supplied matching records.
 
-### Bounded memory for late copies
+### Bounded history
 
-For each measurement partition keep the timestamps of **submitted failures** after their reservations are released. This includes client rejections and expired submissions. An attempt still awaiting a callback remains identifiable in the active set. Local rejections and expired work never submitted to Kafka need no history.
+After a submitted failure's first callback, store its timestamp in `failedProbeHistory` for that measurement partition. This includes client rejections and expired submissions. Rejected admissions and expired work never submitted need no history.
 
-Use a lazily allocated membership set with a minimum heap ordered by send timestamp. Keep the newest **8,192 failed timestamps per source partition** in normal mode and **8,192 × P** in the single mirror set. Insertion beyond the bound retires the smallest timestamp and advances a scalar cutoff to the largest retired timestamp. Ignore records at or below that cutoff as well as exact matches. A late failure already covered by the cutoff needs no entry. Never clear the cutoff on recovery. Reset this state only with the UUID.
+Use a lazily allocated membership set and minimum heap by timestamp. Keep the newest **8,192** failed timestamps per normal partition or **8,192 × P** in one mirror history. On overflow retire the smallest timestamp and advance a scalar cutoff to the largest retired timestamp. Exact matches and timestamps at or below that cutoff stay excluded. Ignore an insertion already covered. Preserve the cutoff across recovery and reset history only with the monitor lifetime.
 
-This limits history to actual failures and takes constant expected lookup time. At 10 ms sampling, 8,192 consecutive submitted failures span about 82 seconds per partition. Local drops during a stall cost no history. Ordering by send time prevents a burst of very late callbacks from evicting newer failures. The conservative cutoff can also suppress an extremely delayed successful record sent before discarded failure history in the same measurement partition. Document this tradeoff in the README. With no failed submissions there is no cutoff and no history growth.
+This provides bounded storage, expected constant lookup time and no history growth on success. At 10 ms intervals 8,192 consecutive submitted failures span about 82 seconds per source. Ordering by send time protects recent failures from bursts of late callbacks. The conservative cutoff can also suppress extremely delayed valid records sent before retired failures. Keep this tradeoff documented in the README.
 
-### Metrics and values
+### Samples and exports
 
-| Event | Existing counter increment | Samples in integer milliseconds |
+Use integer milliseconds. A zero duration is a legitimate sample.
+
+| Event | Counter | Values added |
 | --- | --- | --- |
-| Rejection, expiry or callback error | `kmon_produce_message_failure_count` once for the attempt | None |
-| First timely successful callback | `kmon_produce_message_count` once | Acknowledgement time minus actual send time |
-| Eligible matching fetch | `kmon_consume_message_count` | End-to-end is consume minus encoded send time. Producer-to-broker is record timestamp minus encoded send time. Broker-to-consumer is consume minus record timestamp. |
+| Local rejection, expiry or callback error | `kmon_produce_message_failure_count` once | None |
+| First timely successful callback | `kmon_produce_message_count` once | Acknowledgement decision minus actual send |
+| Eligible fetch | `kmon_consume_message_count` | Producer-to-broker is broker timestamp minus encoded send. Broker-to-consumer is consume minus broker timestamp. End-to-end is consume minus encoded send. |
 | Ignored fetch, duplicate completion or late callback | None | None |
 
-The producer and consumer success counters describe different events. The current `fetches.EachError` branch also increments `ConsumeMessageCount` instead of `ConsumeMessageFailureCount`. Leave this unrelated behavior as it is. Outage verification must count real records and inspect samples independently of that counter.
+The existing `fetches.EachError` branch increments `ConsumeMessageCount` with the reported partition instead of `ConsumeMessageFailureCount`. Preserve that unrelated behavior. Integration readiness never depends on those shared counters.
 
-`internal/stats.Stats` is already mutex-protected. It stores insertion order in the ring and ranks in the red-black tree, expires values older than the configured window and uses the floor of `(count - 1) × percentile / 100`. Keep the one-second publishing loop, the `kmon_producer_ack_quantile` gauge and `kmon_e2e_message_latency_quantile`, `kmon_p2b_message_latency_quantile` and `kmon_b2c_message_latency_quantile` gauges. An empty window still leaves the previous gauge value. No synthetic high latency, zero or error sample is written for a failed probe.
+`internal/stats.Stats` uses a mutex, an insertion-ordered ring, a running sum and a ranked red-black tree with multiplicities. Expire entries older than the configured window on access and insertion. Percentile rank is the floor of `(count - 1) × percentile / 100`. Empty windows have no average or percentile. Keep the one-second publishing loop for `kmon_producer_ack_quantile`, `kmon_e2e_message_latency_quantile`, `kmon_p2b_message_latency_quantile` and `kmon_b2c_message_latency_quantile`. Empty windows leave previous gauge values in place. Never synthesize error samples.
+
+Retain the README guidance for a running monitor with stable topology. In normal mode a rising produce failure count and flat produce and consume counts on one partition alongside rising peer successes indicate a possible stall. Overload and producer errors can also contribute. Check assignment after reconciliation because a partition number does not identify a stable broker. Mirror aggregation cannot identify the stalled source.

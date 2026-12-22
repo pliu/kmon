@@ -2,21 +2,22 @@
 
 ## Responsibility
 
-`pkg/kmon.Monitor` owns one fixed set of physical partitions. Keep the ticker independent of Kafka, bound all pending work per partition and decide each probe's outcome once. Use private helpers in `pkg/kmon` for dispatch and delivery state. No service-wide queue or broker-specific client is needed.
+`pkg/kmon.Monitor` owns a fixed set of physical partitions, a UUID, clients, workers, pending probes, correlation history and statistics. Keep the sampler independent of Kafka calls. Limit unfinished work per partition and make one delivery decision for each admitted attempt.
 
 ## Interface
 
-Preserve the exported constructors and `Start(ctx)`. `NewMonitorFromConfig(cfg, partitions)` selects clients and a UUID. `NewMonitorWithClients` continues to accept the producer, topic, consumer, UUID, partition count, sample period, statistics window and mirror flag. Both initialize the same policy and partition state. Injected clients must honor context cancellation and support the specified shared capacity. The small-buffer test uses the private capacity override described in [Kafka clients](kafka.md).
+`NewMonitorFromConfig(cfg, partitions)` selects [clients](kafka.md), allocates a UUID with `uuid.NewString` and converts the configured interval and window to durations. `NewMonitorWithClients` accepts producer, topic, consumer, UUID, partition count, sample period, statistics window and mirror flag. Both initialize the same private state. `newMonitorWithClients` additionally accepts a test capacity. Injected clients must honor cancellation and the shared capacity contract.
 
-| Private operation | Contract |
+| Operation | Contract |
 | --- | --- |
-| Start publishing with a context | Initialize the per-partition workers once before the first batch. Return a stop-and-join operation for the owner. Unit tests can run this lifecycle without real tickers. |
-| `publishProbeBatch(ctx)` | Visit physical partitions `0` through `P - 1` once, unless cancelled. Return after admission decisions, without waiting for submission or acknowledgement. |
-| `publishProbe(ctx, partition)` | Try to reserve one slot and enqueue one attempt. A full partition records a rejection immediately. |
-| Worker for a physical partition | Take attempts in order. Submit eligible records to `Produce` and proceed when the call returns, without waiting for the callback. |
-| Completion, deadline and consume handlers | Share the same synchronized attempt state. Each invocation can decide an outcome or observe an existing decision. |
+| `Start(ctx)` | Single use. Run the initial batch, warmup and periodic work, then return after monitor teardown. |
+| `startPublishing(parent)` | Initialize one worker per partition before the first batch. Return a stop-and-join operation. Kafka-free tests may use this lifecycle directly. |
+| `publishProbeBatch(ctx)` | Visit each physical partition from zero through `P - 1` once unless cancelled. Return after admission decisions. |
+| `publishProbe(ctx, partition)` | Reserve space and enqueue one attempt or count an immediate rejection. |
+| `publishLoop` and `submitProbe` | Take attempts in order, submit live records to `Produce` and continue when the call returns. No wait for an asynchronous callback. |
+| `checkProbeLocked`, `finishProbeLocked`, `completeProbe` and `releaseLocked` | Resolve expiry, cancellation, callback results and capacity independently for the original attempt. |
 
-Use an internal time source for current time and scheduling deadline notifications. Production uses Go time with its monotonic component, a child context with the absolute deadline and `context.AfterFunc`. A test time source must support synchronous virtual advance and controlled deadline notification. Keep the exported construction API unchanged.
+`monitorClock` supplies `now`, `warmupTimer` and `schedule`. Production uses Go time with its monotonic component, `time.NewTimer`, `context.WithDeadline` and `context.AfterFunc`. Controlled clocks are confined to the Kafka-free tests.
 
 ## Interactions
 
@@ -24,51 +25,49 @@ Use an internal time source for current time and scheduling deadline notificatio
 flowchart TD
     T[Partition visit] -->|full| R[Reject once]
     T -->|reserve| Q[Queued]
-    Q -->|still live| K[Submitted]
-    Q -->|expired before call| U[Fail and release]
+    Q -->|live| K[Submitted]
+    Q -->|expired| U[Fail and release on removal]
     K -->|timely callback| C[Decide and release]
     K -->|deadline| H[Fail and hold slot]
     H -->|late callback| L[Release only]
 ```
 
-Each partition owns a FIFO channel with capacity `L` and a single worker. One reservation covers the attempt across all stages. The FIFO never adds another `L` slots to the bound. Count an attempt from reservation through its first callback, including time blocked inside `Produce`. An expired queued item still occupies its reservation until removed. There is no waiting list behind the FIFO.
+Each `partitionPublisher` has one FIFO channel of capacity `L`, one worker and a pending set keyed by attempt pointer. One reservation spans queueing, submission and the first callback. An expired queued item occupies its reservation until removed. There is no extra waiting list.
 
-A short monitor mutex protects admission counts, outstanding attempt identities, completion flags and the [consumer correlation state](measurements.md). Keep critical sections free of Kafka calls, blocking channel operations, waits, client closes and timer joins. Serialize metric decisions under the lock and use the existing thread-safe counters and `Stats` for their updates. Make shutdown wait for any committed updates before returning. Avoid per-probe waiting goroutines, polling scans of historical attempts and per-rejection logs.
+`Monitor.mu` protects pending state, attempt transitions, stopping and [measurement correlation](measurements.md). Keep Kafka calls, blocking channel operations, client closes and joins outside it. Serialize sample and counter decisions inside it. Each statistics object has its own mutex. Publishing the monitor itself belongs to [KMon](service.md). The two synchronization boundaries serve different lifetimes.
 
 ## Behavior
 
-### Starting and sampling
+### Start and sampling
 
-1. Initialize workers before warmup. A pre-cancelled context skips publication. Otherwise keep the initial batch and the existing three-second warmup, replacing the sleep with a timer selectable against cancellation. Deadlines operate during warmup.
-2. After warmup start the consumer, one-second quantile loop and ordinary sample ticker. Keep the existing tick semantics. There is no catch-up for dropped ticks.
-3. Check cancellation before each admission. At capacity, increment the affected failure counter once with no record allocation, timer or client call. Otherwise reserve a slot, set the deadline to admission time plus **five seconds**, register the attempt and its cancellation hook, then enqueue without waiting. Register before exposing work to another goroutine. A failed enqueue rolls back its reservation and notification and follows the rejection rule. A shutdown that prevents admission creates no attempt.
-4. The worker checks the attempt again when dequeuing. Discard already cancelled or expired work without calling Kafka. For a live attempt capture the actual send time immediately before submission. Create the record and register its identity before entering `Produce`, which may complete inline. The original deadline still includes any queue delay. Never resubmit a failed or expired attempt.
+1. Start the publishing lifecycle. On pre-cancellation skip publication and tear down. Otherwise issue the initial batch and wait on the **three-second warmup timer** or context cancellation. Deadline processing remains live throughout warmup.
+2. After warmup start the consumer, one-second quantile loop and normal sample ticker. Do not replay missed ticks. Integration tests use these real timers.
+3. Check cancellation before each admission. At capacity increment the affected failure counter once, with no record, timer or Kafka call. Otherwise reserve under the monitor lock, set the absolute deadline to admission plus **five seconds**, track the attempt and install its cancellation hook before exposing it to the worker. Enqueue without blocking. A failed enqueue records one failure and releases the reservation and notification.
+4. Recheck at dequeue. Skip expired or abandoned work and release its reservation. For a live attempt record the actual send instant, register its wire identity under the lock and prepare the UUID key and decimal value before `Produce`. The original deadline includes queue delay. The callback captures the attempt itself and can run before `Produce` returns.
 
-### One decision, one release
+### One decision and one release
 
-An attempt carries its immutable target partition, admission deadline, child context and cancellation controls, optional send time and wire identity, optional early fetch timestamps, delivery outcome and a separate reservation flag. The callback captures the attempt itself. Never use a returned record's partition to choose the counter or release a slot. A pre-buffer failure in franz-go can replace it with zero.
+`probeAttempt` holds the original physical target, deadline, child context and stop controls, send time, wire timestamp, optional early fetch times, outcome and a distinct released flag. Use the captured target for attribution and release. A client error before buffering can change the returned partition to zero.
 
-| Event while running | Delivery decision | Reservation |
+| Event | Decision | Reservation |
 | --- | --- | --- |
-| Admission rejected | Increment failure once immediately | None retained |
-| Deadline reached before submission | Increment failure once and prevent submission | Release when removed from the FIFO |
-| First callback has an error before deadline | Increment failure once | Release |
-| First callback succeeds strictly before deadline | Increment produce success once and add one acknowledgement duration | Release |
-| Submitted attempt reaches deadline with no callback | Increment failure once, invalidate its measurement and cancel its context | Retain through callback |
-| First callback at or after deadline | Record expiry if undecided, even on a nil error | Release once |
-| Repeated callback or notification after decision | No counter or sample change | Never release twice |
+| Local rejection | One produce failure | None retained |
+| Expiry before submission | One failure, prevent submission | Release on removal |
+| First callback error before deadline | One failure | Release |
+| First success strictly before deadline | One produce success and acknowledgement duration | Release |
+| Submitted probe expires without callback | One failure, discard any held observation and cancel its context | Hold until callback or teardown |
+| First callback at or after deadline | Count expiry if still pending, even for a nil error | Release once |
+| Duplicate callback or late notification | No additional sample or counter | No second release |
 
-Use the same transition for every deadline observation, including a callback racing a delayed timer. Compare the current monotonic time with the absolute deadline at the decision point. Equality is expired. Do not match callbacks by a reusable slot number.
+Check current time at the decision under the lock. Equality with the deadline is expiry even with a delayed handler. Check parent cancellation as well as stopping, since a callback can precede sampler teardown. Expiry already reached takes precedence. An individual child deadline never cancels the parent.
 
-Every handler checks the monitor context as well as the stopping flag under the lock. The parent can be cancelled before the sampler sees it. If so, use the shutdown rule below even if a client error or child notification gets there first. An individual probe's deadline never cancels its parent. Stop its hook and cancel its child context after a terminal decision. A notification caused by cleanup cannot change a completed outcome. Track each hook before registration. If stopping the hook succeeds, retire that registration immediately. Otherwise the handler retires it on exit. Join registrations only after stopping admission.
+Stop the hook and cancel its child after a terminal decision. Register work before scheduling. If the hook stops before running, retire that work immediately. Otherwise the handler retires it on exit. Join only after admission stops. Avoid a waiting goroutine per attempt, historical scans and logging every rejection.
 
-A failed submission invalidates any early consumption. For an expired submission whose client callback has yet to arrive, leave its identity in the bounded outstanding set so a late fetch is ignored. Record the failed identity on removal as specified in [Measurements](measurements.md). As soon as Kafka starts completing old attempts, the freed slots are available on ordinary ticks. A late successful callback for a timed-out attempt only releases space.
+Failed submissions lose any held fetch. An expired submitted identity remains active until its first callback, then enters bounded [failed history](measurements.md). A late success can only free space. Subsequent ticks reuse it under the same monitor UUID.
 
-### Stopping
+### Stop
 
-The context belongs to one monitor. Cancellation during warmup, sampling, polling or a blocked submission follows the same teardown.
-
-1. Stop admission and tickers, mark the monitor stopping under the state lock and cancel its child work. If a pending attempt has already reached its deadline, count it as expired once. Abandon other unfinished attempts as shutdown work without recording broker failures. Preserve all earlier decisions.
-2. Workers and the consumer use the cancelled context to leave queue waits, `Produce` and `PollFetches`. Check cancellation before handling a dequeued item or a poll result. Stop the quantile loop. Join the workers and loops, discard remaining queued items, and stop or join deadline handlers. Keep locks free while waiting.
-3. Close each distinct owned client once. Do not wait for withheld callbacks before closing. Closing can itself trigger callbacks. Guard the stopping state so such callbacks cannot publish metrics or operate on a reused reservation.
-4. Clear residual bookkeeping for that monitor after close, including any attempt a fake never completed. Return from `Start` with no active monitor work. A callback invoked even later must be harmless. A new monitor has separate state and requires no cooperation from the previous one.
+1. Stop admission and tickers, set stopping under the lock and resolve pending attempts. Count any already due expiry once. Mark other unfinished attempts abandoned without fabricating broker failures. Preserve earlier decisions.
+2. Cancel child work. Workers and the consumer use cancelled contexts to leave queue waits, `Produce` and `PollFetches`. Check cancellation before submitting a dequeued item or handling a poll. Join workers, deadline handlers, consumer and quantile loop without holding the state lock.
+3. Close each distinct owned client once, without waiting for withheld callbacks first. A close can itself invoke callbacks. Stopping prevents these from adding measurements or releasing reused slots.
+4. Clear residual publishers, queues, measurements and parent bookkeeping under the lock. The UUID and statistics maps remain immutable in structure. A callback arriving after return is harmless. A replacement owns entirely separate state.
