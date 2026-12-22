@@ -2,10 +2,30 @@
 
 A Kafka monitoring tool written in Go to provide insights into Kafka cluster performance and behavior.
 
-## Properties
+## Topic ownership and recovery
 
-- **Static Partitions:** Each `Monitor` instance assumes that the set of partitions it finds for a topic at startup is static and will not change throughout its lifetime. The monitor does not currently handle dynamic partition changes.
-- **Message Self-Processing:** Each `Monitor` instance only processes messages that it has created. This is verified by checking the UUID in the message key, which is unique to each `Monitor` instance.
+Reserve `producerMonitoringTopic` exclusively for kmon. **Initial provisioning can delete an existing topic**, even if its size is correct. The manager creates one single-replica partition per broker with `min.insync.replicas=1`, `LogAppendTime` and 30-minute retention. Each monitor has a fixed partition count and a unique UUID used as its probe key. Kafka assigns a separate topic ID to the log behind the name.
+
+Once running, kmon checks the producer topic ID, partition count and broker membership every 60 minutes by default (`topicReconciliationFrequencyMin`). In ordinary mode a fetch reporting `UNKNOWN_TOPIC_ID` triggers an early identity check. Scheduled checks still detect a replacement if no fetch error surfaces.
+
+- After confirming absence, the manager recreates the topic with managed settings. A failed metadata request alone cannot establish absence.
+- If the ID changes while the partition count remains correct and the broker set stays the same, kmon adopts the replacement in place, preserving its records and settings. A confirmed wrong count or broker membership change can trigger deletion and reprovisioning.
+- A replacement gets a fresh monitor UUID and empty latency windows. Rechecking the same state keeps the UUID. Each new monitor sends an initial batch and warms up for **three seconds** before polling and periodic sampling. Defaults are 100 ms between batches and a 60-second statistics window. Process counters persist across replacements and empty windows can leave old quantile gauges visible until fresh samples arrive.
+
+In **mirror mode**, configure `consumerKafkaConfig` and `consumerMonitoringTopic`. Provision and restore the destination externally and arrange for probes to be copied with keys and values intact. On a stale destination ID, kmon renews only the consumer subscription by name. The source ID, producer, monitor UUID and windows stay in place. Supply fresh copies after renewal because the consumer starts at the end.
+
+## Reading fetch metrics
+
+Compare rates over the same interval on `/metrics`.
+
+- `kmon_consume_message_count` counts eligible local records. Foreign UUIDs, malformed timestamps and copies of failed probes add no samples. An observation that arrives before its acknowledgement waits for timely producer success.
+- `kmon_consume_message_failure_count` counts each surfaced Kafka fetch error, including repeats. Subscribed clients expose retryable broker errors so even a transient error can raise this counter. Poll cancellation, context deadline expiry and client closure are excluded. A mixed poll can increase both counters. Only eligible records contribute consume latency samples.
+
+Ordinary mode uses physical partition labels. Fetch failures use the partition Kafka reports, including `partition="-1"` for topic-level errors. Mirror mode combines all successes, failures and latency windows under `partition="0"`, so it cannot isolate a stalled source.
+
+On brokers that support topic IDs, kmon sends the ID on every fetch, even when offsets are unchanged. This makes stale IDs visible promptly at the cost of larger requests than incremental fetches. Expect one stale-ID warning per incident on the subscribed topic, even as failures accumulate.
+
+Consecutive error-only polls back off for 200 ms, 400 ms, 800 ms and then one second at most. After an ordinary fetch error, buffered records interrupt the wait so a failed broker doesn't hold up healthy partitions. A stale-ID error keeps the full delay. Shutdown cancels either wait. A poll with records or no errors resets the delay.
 
 ## Recognizing a stalled partition
 
@@ -15,9 +35,7 @@ For an already running monitor with stable topology, reachable partitions can co
 - On healthy peers such as partitions 0 and 2, both `kmon_produce_message_count` and `kmon_consume_message_count` keep increasing.
 - When partition 1 recovers, its produce and consume counts start increasing again. Its failure count levels off once failures stop. Old latency quantile gauges can retain their last value when the window empties.
 
-Compare the rate of `kmon_consume_message_count` (eligible observations of this monitor's probes) with `kmon_consume_message_failure_count` (each Kafka fetch error, including repeats). A single poll can report errors and deliver healthy records. Only eligible records add consume successes and latency samples. In ordinary mode, fetch failures use the partition Kafka reports, including `partition="-1"` for a topic-level error.
-
-Overload and producer errors can also raise the produce failure count. Check the current topic assignment to identify the broker because partition numbers can map to different brokers after reconciliation. Mirror mode aggregates successes, failures and latency samples under `partition="0"`, so these metrics cannot isolate the stalled source there.
+Check fetch failure rates alongside those changes. Overload and ordinary producer errors can also raise produce failures. Check the current topic assignment before identifying the broker because partition numbers can map to different brokers after reconciliation.
 
 ### How capacity and recovery work
 
@@ -35,6 +53,8 @@ Run these commands from the repository root in the same shell. Use the module's 
 
 ```sh
 export GOTOOLCHAIN=go1.23.8
+go version
+golangci-lint version
 ```
 
 ### Everyday tests (no Kafka required)
@@ -47,11 +67,29 @@ go test -count=1 -v -run '^(TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon
 make unit_tests
 ```
 
+For acceptance, require empty formatting output and run both vet modes, tagged lint, the unit target above, race checks and the build.
+
+```sh
+gofmt -l main.go internal pkg
+go vet ./...
+go vet -tags integration ./...
+golangci-lint run --build-tags integration
+make unit_tests
+go test -race -count=1 ./...
+go test -race -count=20 -run '^(TestMonitorCancellation|TestProbeDeadline|TestProbeDeadlineCancellation|TestFetchRecovery|TestTopicIdentity)$' ./pkg/kmon
+make build
+```
+
 ### Full integration suite
 
 **These tests create and delete real topics.** Use only a ready, exclusively owned three-broker `confluentinc/cp-kafka:7.8.0` cluster with reachable advertised listeners and topic creation and deletion enabled. Never use a shared listener or stop someone else's cluster.
 
-For a dedicated repository Compose deployment, run `make start_kafka` before testing. Compose advertises `localhost:10000` through `localhost:10002`. Run `unset KMON_TEST_BROKERS` to use the default seed `localhost:10000`.
+For a dedicated repository Compose deployment, start the cluster and select the default seed `localhost:10000`. Compose advertises `localhost:10000` through `localhost:10002`.
+
+```sh
+make start_kafka
+unset KMON_TEST_BROKERS
+```
 
 For another isolated cluster, set a comma-separated list of advertised `host:port` seeds. Use decimal ports from 1 to 65535 and bracket IPv6 addresses (for example, `[::1]:24000`). An explicitly empty value or malformed entry fails the test. The override affects only tests and requires no source or production configuration changes. A failed connection never falls back to the default.
 
@@ -60,7 +98,7 @@ For another isolated cluster, set a comma-separated list of advertised `host:por
 export KMON_TEST_BROKERS=localhost:24000,localhost:24001,localhost:24002
 ```
 
-Confirm responses from all three brokers and an elected controller before testing. For the owned Compose cluster, use the following commands. Use equivalent checks on any other deployment.
+Verify all three advertised listeners from the test host, an elected controller and successful creation and deletion of a fresh, previously absent scratch topic before testing. Confirm its absence again. For the owned Compose cluster, use the following commands. Use equivalent checks on any other deployment.
 
 ```sh
 docker compose exec -T kafka1 kafka-broker-api-versions --bootstrap-server kafka1:9092
@@ -73,11 +111,30 @@ docker compose exec -T kafka1 kafka-metadata-quorum --bootstrap-server kafka1:90
 make all_tests
 ```
 
-Each parallel case owns a fresh `kmon-it-<case>-<uuid>` topic per invocation. The mirror case uses its own topic for both clients. Cleanup stops the case's work before deleting its exact topic and checking absence. Never delete by prefix.
+#### What to verify
+
+The [eight live cases](docs/architecture/kmon/modules/integration-tests.md) run in parallel. Each token below gets a fresh `kmon-it-<token>-<uuid>` name. Seven cases use one name each and independent mirror recovery uses two, for **nine distinct names per full run**.
+
+| Test | Token(s) | Evidence in a passing run |
+| --- | --- | --- |
+| `TestKMonIntegration` | `service` | Startup, deletion recovery, confirmed four partitions and automatic correction to three with fresh samples. Only this case shortens reconciliation to three seconds. |
+| `TestTopicManagerMaybeReconcileTopicNoTopic` | `missing` | Direct creation from absence to three single-replica partitions. |
+| `TestTopicManagerMaybeReconcileTopicIncorrectTopic` | `incorrect` | Direct correction from one partition to three with a new ID. |
+| `TestMonitorIntegration` | `normal` | Standalone, replication factor three, shared client and four latency families on every partition. |
+| `TestMonitorIntegrationMirrored` | `mirror` | Standalone, replication factor three, separate clients sharing one topic and samples only at zero. |
+| `TestKMonDeletionRecovery` | `deletion` | Delete only. The manager creates a new three-partition log. |
+| `TestKMonSameSizeReplacement` | `replacement` | Externally recreate three partitions and seed partition 0. After adoption a fresh reader verifies the exact acknowledged partition, offset, key and value on the same replacement ID. |
+| `TestKMonMirrorDestinationRecovery` | `source`, `destination` | Externally replace only the destination. The source ID, producer and UUID stay fixed. |
+
+The last three cases use default timing. Check the fault time and the first real `UNKNOWN_TOPIC_ID` poll for the original UUID and subscribed name within 15 seconds of fault initiation. **Recovery must finish within 15 seconds of that first poll** (t0), including any remaining fault setup, repair, warmup and both observations. Check the logged IDs, UUIDs, elapsed times and both count vectors. First require positive sample counts for acknowledgement, producer-to-broker, broker-to-consumer and end-to-end latency. Then every count must grow on the same monitor and topic IDs.
+
+For both managed faults, require a different Kafka ID, exactly one new monitor with a fresh UUID and growth in all 12 entries across partitions 0–2. For mirror recovery, the test relay copies probes from source partition 1 to destination partition 2. Check that it resumes beyond the last copied source offset on the new destination ID. In the first recovered vector, each of the three consume latency counts must exceed the total number of copies sent before deletion. All four counts must then grow at index zero only.
 
 #### After every run
 
-Confirm in the verbose output that all ordinary tests and the [five live cases](docs/architecture/kmon/modules/integration-tests.md) passed. Any skip, race report, panic, timeout or nonzero exit invalidates the run. Match each of the five distinct logged topic names to a cleanup confirmation and verify that none appear in a read-only listing on the same cluster.
+Finish this check before starting the next process, including after `make all_tests`. Check exit status and verbose output for all ordinary tests and all eight cases. Reject any skip, filtering, race, panic, hang, timeout, failure or nonzero exit. Cleanup stops the owners before deleting exact names. Match **each of the nine logged names** to its own `cleanup confirmed absence of` line. A missing confirmation invalidates the run.
+
+Check all nine exact names against a fresh read-only listing on the same cluster. Deletion can reach the listing broker slightly later than the broker that confirmed cleanup. Allow **five seconds from the start of the first listing**. If any name still appears, repeat only the listing at 250 ms intervals within that budget. Stop when one successful listing shows all nine absent. Fail if the listing command fails or absence is unconfirmed at the deadline. Keep each listing outside the checkout and timing. Never issue another delete or delete by prefix.
 
 ```sh
 # Owned Compose cluster only. Use the equivalent listing on other deployments.
@@ -97,25 +154,41 @@ go test -c -tags integration -cover -o "$TMPDIR/kmon.test" ./pkg/kmon
 /usr/bin/time -p "$TMPDIR/kmon.test" -test.v -test.count=1 -test.parallel=5 -test.timeout=2m
 ```
 
-Record all three `real` times in order, including setup, ordinary tests, waits and cleanup. Sort a copy and take the middle value. The **median must be at most 25 seconds**. Keep slow and failed attempts. Never filter tests, use cached results, add case durations or mix builds.
+Record all three `real` times in order, including setup, ordinary tests, waits and cleanup. Sort a copy and take the middle value. The **median must be at most 25 seconds**. Keep slow and failed attempts. Diagnose misses by phase and repeat the full protocol after corrections. Never filter tests, use short mode, reuse cached results, add case durations or mix builds.
 
-Build the race binary once, then run the **last line twice sequentially** as fresh processes. Record each result separately from the median.
+Build the race binary once, then run the **last line twice sequentially** as fresh processes. Finish the first process and its cleanup check before starting the second. Keep race detection enabled and record each result separately from the median.
 
 ```sh
 go test -c -race -tags integration -o "$TMPDIR/kmon-race.test" ./pkg/kmon
 "$TMPDIR/kmon-race.test" -test.v -test.count=1 -test.parallel=5 -test.timeout=2m
 ```
 
-After all checks, use `make stop_kafka` only for a dedicated repository Compose cluster started for this run.
+### Separate single-broker stall
 
-## Kafka Cluster Management
+Run this **only on a dedicated Compose deployment you own**, with no other tests running. A seed override grants no permission to pause a broker. Keep logs, assignments, timestamped scrapes and counter deltas under the private `TMPDIR`. Use the same environment in both terminals.
 
-The project includes commands to start and stop a 3-node Kafka cluster using Docker Compose:
+1. Choose a unique `STALL_TOPIC` and unused `METRICS_PORT`. Confirm the exact name is absent using the listing above. Following `test_config.json`, put only `producerKafkaConfig.seedBrokers` (the owned listeners) and `producerMonitoringTopic` (the chosen name) in `$TMPDIR/stall.json`. Leave consumer and timing fields absent. Start one process in the first terminal.
+
+   ```sh
+   ./build/kmon -config.path "$TMPDIR/stall.json" -metrics.port "$METRICS_PORT" >"$TMPDIR/stall.log" 2>&1
+   ```
+
+2. Record the sole `Starting monitor instance` UUID, Kafka topic ID and actual assignments. Poll with a deadline until two snapshots show rising produce and consume successes on all three partitions. Repeat the scrape during the pause and after restoration.
+
+   ```sh
+   docker compose exec -T kafka1 kafka-topics --bootstrap-server kafka1:9092 --describe --topic "$STALL_TOPIC"
+   curl --fail --silent --show-error --max-time 2 "http://localhost:$METRICS_PORT/metrics"
+   ```
+
+3. Map one partition's sole replica to its Compose service (`BROKER_SERVICE`) using the broker ID. **Before pausing**, install an exit and interruption trap and an independent deadline watchdog to run `docker compose unpause "$BROKER_SERVICE"` even on failure. Cap the pause at **25 seconds**. Run `docker compose pause "$BROKER_SERVICE"`, allow the five-second delivery deadline to elapse and require rising produce failures on that partition. Require two observations of continued produce and consume progress on each healthy peer during the pause. Unpause immediately on proof or failure and verify restoration.
+4. Within **30 seconds** of restoration, require rising produce and consume successes on all three partitions, the same Kafka ID and no monitor stop or additional start. Save the evidence. Send SIGINT to the owned process, verify a clean exit, then delete only its exact topic. Repeat the listing and both readiness checks above to confirm absence and cluster health.
+
+   ```sh
+   docker compose exec -T kafka1 kafka-topics --bootstrap-server kafka1:9092 --delete --topic "$STALL_TOPIC"
+   ```
+
+After all checks, stop only the dedicated repository Compose cluster started with `make start_kafka` for this run.
 
 ```sh
-# Start a 3-node Kafka cluster
-make start_kafka
-
-# Stop the Kafka cluster
 make stop_kafka
 ```

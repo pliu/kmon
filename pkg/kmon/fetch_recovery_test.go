@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/phuslu/log"
+	"github.com/pliu/kmon/internal/fetchready"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -91,6 +92,7 @@ func TestFetchRecovery(t *testing.T) {
 	for _, mirror := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mirror=%t", mirror), func(t *testing.T) {
 			t.Run("error only", func(t *testing.T) { testErrorOnly(t, mirror) })
+			t.Run("healthy records during retryable error", func(t *testing.T) { testHealthyFetchDuringBackoff(t, mirror) })
 			t.Run("real delay cancellation", func(t *testing.T) { testRealPollDelay(t, mirror) })
 			t.Run("incident boundaries", func(t *testing.T) { testIncidentBoundaries(t, mirror) })
 			t.Run("mixed", func(t *testing.T) { testMixedFetch(t, mirror) })
@@ -132,6 +134,65 @@ func TestFetchRecovery(t *testing.T) {
 			t.Run("parent shutdown", func(t *testing.T) { testFetchShutdown(t, mirror) })
 		})
 	}
+}
+
+func testHealthyFetchDuringBackoff(t *testing.T, mirror bool) {
+	client := &struct {
+		*probeClient
+		*fetchready.Signal
+	}{newProbeClient(), new(fetchready.Signal)}
+	m := NewMonitorWithClients(client, "topic", client, "id", 3, time.Second, time.Minute, mirror)
+	clock := useManualClock(m)
+	capture := captureIncidents(m)
+	type delayEntry struct {
+		delay time.Duration
+		err   error
+	}
+	entered := make(chan delayEntry, 1)
+	m.pollDelay = func(ctx context.Context, delay time.Duration) error {
+		entered <- delayEntry{delay, ctx.Err()}
+		return waitForDelay(ctx, time.Hour) // Only a record or shutdown can release this.
+	}
+	client.startTestConsumer(t, m)
+	for n, early := range []bool{true, false} {
+		before := readFetchSnapshot(t, m)
+		record := &kgo.Record{
+			Partition: 2, Key: []byte("id"),
+			Value:     []byte(strconv.FormatInt(clock.read().UnixNano(), 10)),
+			Timestamp: clock.read().Add(time.Millisecond),
+		}
+		if early {
+			client.beforePollReturn = func() { client.OnFetchRecordBuffered(record) }
+		}
+		client.sendFetches(t, kgo.Fetches{testFetch(kgo.FetchPartition{Partition: 1, Err: kerr.LeaderNotAvailable})})
+		entry := await(t, entered)
+		require.Equal(t, 200*time.Millisecond, entry.delay)
+		if early {
+			require.ErrorIs(t, entry.err, context.Canceled)
+		} else {
+			require.NoError(t, entry.err)
+		}
+		clock.advance(t, 3*time.Millisecond)
+		if !early {
+			client.OnFetchRecordBuffered(record)
+		}
+		await(t, client.polling)
+		client.beforePollReturn = func() { client.OnFetchRecordUnbuffered(record, true) }
+		client.deliver(t, "topic", []*kgo.Record{record})
+		client.beforePollReturn = nil
+		p := m.measurementPartition(2)
+		var consumed [3]int
+		consumed[p] = 1
+		before.checkFetch(t, m, consumed, map[int]int{m.measurementPartition(1): 1})
+		require.Equal(t, slices.Repeat([]int64{2}, n+1), m.b2cStats[p].Values())
+		require.Equal(t, slices.Repeat([]int64{3}, n+1), m.e2eStats[p].Values())
+		capture.check(t, m)
+	}
+
+	// Even a buffered record must not bypass stale-ID pacing.
+	client.OnFetchRecordBuffered(&kgo.Record{})
+	client.sendFetches(t, kgo.Fetches{testFetch(kgo.FetchPartition{Partition: 1, Err: kerr.UnknownTopicID})})
+	require.Equal(t, delayEntry{delay: 200 * time.Millisecond}, await(t, entered))
 }
 
 type pollWait struct {

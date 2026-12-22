@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pliu/kmon/internal/fetchready"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
@@ -136,6 +137,9 @@ func requireClientOptions(t *testing.T, client *kgo.Client, cfg *config.KafkaCon
 	t.Helper()
 	require.Equal(t, cfg.SeedBrokers, client.OptValue(kgo.SeedBrokers))
 	require.Equal(t, kgo.NewOffset().AtEnd(), client.OptValue(kgo.ConsumeResetOffset))
+	require.Equal(t, len(topics) > 0, client.OptValue(kgo.KeepRetryableFetchErrors))
+	require.Equal(t, len(topics) > 0, client.OptValue(kgo.DisableFetchSessions))
+	require.Equal(t, len(topics) > 0, fetchready.FromClient(client) != nil)
 	partitioner := client.OptValue(kgo.RecordPartitioner).(kgo.Partitioner).ForTopic("source")
 	require.Equal(t, 2, partitioner.Partition(&kgo.Record{Partition: 2}, 3))
 	subscriptions := client.OptValue(kgo.ConsumeTopics)

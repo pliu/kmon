@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/pliu/kmon/internal/fetchready"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -35,7 +36,13 @@ func clientOptions(cfg *config.KafkaConfig, consumeTopics []string) []kgo.Opt {
 	}
 
 	if len(consumeTopics) > 0 {
-		opts = append(opts, kgo.ConsumeTopics(consumeTopics...))
+		// Send the topic ID even when offsets are unchanged. Otherwise an
+		// incremental fetch can omit it. Let the monitor see the first
+		// UNKNOWN_TOPIC_ID instead of filtering transient broker errors.
+		ready := new(fetchready.Signal)
+		opts = append(opts, kgo.ConsumeTopics(consumeTopics...),
+			kgo.WithContext(ready.Context()), kgo.WithHooks(ready),
+			kgo.DisableFetchSessions(), kgo.KeepRetryableFetchErrors())
 	}
 
 	return opts

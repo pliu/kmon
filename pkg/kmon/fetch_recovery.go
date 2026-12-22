@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pliu/kmon/internal/fetchready"
 	"github.com/pliu/kmon/internal/set"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -71,7 +72,7 @@ func (m *Monitor) consumeLoop(ctx context.Context) {
 		if poll.hasRecords || poll.errors == 0 {
 			delay = initialDelay
 		} else {
-			if err := m.pollDelay(ctx, delay); err != nil {
+			if err := m.waitAfterErrors(ctx, delay, poll.hasStale); err != nil {
 				return
 			}
 			delay = min(2*delay, time.Second)
@@ -80,6 +81,22 @@ func (m *Monitor) consumeLoop(ctx context.Context) {
 			m.renewMirrorConsumer(ctx, &state)
 		}
 	}
+}
+
+// Pace error-only polls, but don't hold up healthy partitions when a broker
+// is unavailable. Stale IDs still require the full delay before recovery.
+func (m *Monitor) waitAfterErrors(ctx context.Context, delay time.Duration, stale bool) error {
+	ready := fetchready.FromClient(m.consumerClient)
+	if stale || ready == nil {
+		return m.pollDelay(ctx, delay)
+	}
+	wait, stop := ready.UntilRecord(ctx)
+	defer stop()
+	if err := m.pollDelay(wait, delay); !errors.Is(err, context.Canceled) {
+		return err
+	}
+	// A record cancels only the delay. Shutdown cancels the parent too.
+	return ctx.Err()
 }
 
 // Only consumeLoop touches the current consumer until teardown joins it.
