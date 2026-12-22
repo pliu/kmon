@@ -387,6 +387,29 @@ func testTopicRepairs(t *testing.T) {
 		require.Equal(t, []string{"withdraw", "install 2"}, s.events)
 	})
 
+	t.Run("metadata alone cannot permanently exclude a live ID", func(t *testing.T) {
+		s := running(t, a)
+		// B was actually older than A, but this is the first time we saw it.
+		s.see(b, 5)
+		require.NoError(t, s.pass(t, ctx))
+		require.False(t, s.tm.ids.isRetired(idA))
+		// Fresh metadata for A persists past the extra check.
+		s.see(a, 6)
+		require.NoError(t, s.pass(t, ctx))
+		require.Equal(t, idA, s.tm.applied.id)
+		require.Empty(t, s.requests)
+
+		// A later layout change on the live topic must still be actionable.
+		s.see(wrong, 5)
+		s.see(missing, 5)
+		s.see(c, 5)
+		require.NoError(t, s.pass(t, ctx))
+		requireDeleteID(t, s.requests[0], idA)
+		require.True(t, s.tm.ids.isRetired(idA))
+		require.True(t, s.tm.ids.isRetired(idB))
+		require.Equal(t, idC, s.tm.applied.id)
+	})
+
 	t.Run("retired initial ID is skipped before live discovery", func(t *testing.T) {
 		s := running(t, a)
 		s.see(missing, 5)

@@ -178,10 +178,8 @@ func (tm *TopicManager) confirmChange(ctx context.Context, obs topicObservation,
 
 func (tm *TopicManager) installTopic(obs topicObservation, brokers *set.Set[int32]) {
 	tm.doneReconcilingCallback(obs.partitions)
-	// Even an in-place adoption supersedes the previous installed ID.
-	if tm.applied.id != obs.id {
-		tm.ids.retire(tm.applied.id)
-	}
+	// Broker reads can arrive out of order. Only controller responses
+	// retire IDs permanently, even for a previously installed monitor.
 	tm.ids.installed(obs.id)
 	tm.applied, tm.appliedBrokers = obs, brokers
 	tm.previousBrokerSet = brokers
