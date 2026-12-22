@@ -10,7 +10,8 @@ Once running, kmon checks the producer topic ID, partition count and broker memb
 
 - After confirming absence, the manager recreates the topic with managed settings. A failed metadata request alone cannot establish absence.
 - If the ID changes while the partition count remains correct and the broker set stays the same, kmon adopts the replacement in place, preserving its records and settings. A confirmed wrong count or broker membership change can trigger deletion and reprovisioning.
-- A replacement gets a fresh monitor UUID and empty latency windows. Rechecking the same state keeps the UUID. Each new monitor sends an initial batch and warms up for **three seconds** before polling and periodic sampling. Probes sent during warmup contribute producer results only. Their buffered records are excluded from consume counts and latency windows so the wait does not inflate Kafka latency. Defaults are 100 ms between batches and a 60-second statistics window. Process counters persist across replacements and empty windows can leave old quantile gauges visible until fresh samples arrive.
+- Rechecking the same state keeps the monitor UUID. When a monitor stops or the manager withdraws it after confirming a change, kmon immediately clears that monitor's latency gauges, including those for removed partitions. They stay absent throughout repair.
+- A replacement starts with a fresh monitor UUID and empty latency windows. Each new monitor sends an initial batch and warms up for **three seconds** before polling, periodic sampling and quantile refreshes begin. Probes sent during warmup contribute producer results only. Their buffered records are excluded from consume counts and latency windows so the wait does not inflate Kafka latency. Defaults are 100 ms between batches and a 60-second statistics window.
 
 In **mirror mode**, configure `consumerKafkaConfig` and `consumerMonitoringTopic`. Provision and restore the destination externally and arrange for probes to be copied with keys and values intact. On a stale destination ID, kmon renews only the consumer subscription by name. The source ID, producer, monitor UUID and windows stay in place. Supply fresh copies after renewal because the consumer starts at the end.
 
@@ -29,13 +30,19 @@ Consecutive error-only polls back off for 200 ms, 400 ms, 800 ms and then one se
 
 ## Recognizing a stalled partition
 
-For an already running monitor with stable topology, reachable partitions can continue to make progress during a broker outage. In ordinary mode, compare changes over the same interval in `/metrics`.
+kmon reports latency in integer milliseconds. On a successful `/metrics` scrape, **0 ms is a valid measurement**. If both `p50` and `p99` are missing, kmon exports no current quantile for that latency family and partition. This can happen during warmup, before the first refresh with samples, after window expiry, during repair or after partition removal. Absence alone cannot identify a failed broker.
+
+Every second, kmon checks the acknowledgement, producer-to-broker, broker-to-consumer and end-to-end windows independently for each partition. The first refresh that finds an empty window removes both quantiles. The first refresh with fresh samples restores both, even if a single observation supplies both values. If only consumption stalls, acknowledgements can keep updating while the other three pairs expire.
+
+For example, suppose `statsWindowSeconds` is 5 (default 60) and refreshes fall on whole seconds. A final sample added at second 0 still counts at second 5. Without another sample, the pair disappears at second 6. Sample age starts when kmon adds the sample to the window. The separate five-second producer delivery deadline starts at probe admission. Scrape timing can delay when you see a change. Removing gauges leaves Prometheus history intact.
+
+For an already running monitor with stable topology, reachable partitions can continue to make progress during a broker outage. All four success and failure counters remain cumulative within the process across window expiry and monitor replacement. In ordinary mode, compare their rates or deltas over the same interval on the affected partition and healthy peers.
 
 - On partition 1, `kmon_produce_message_failure_count{partition="1"}` rises while `kmon_produce_message_count{partition="1"}` and `kmon_consume_message_count{partition="1"}` flatten.
 - On healthy peers such as partitions 0 and 2, both `kmon_produce_message_count` and `kmon_consume_message_count` keep increasing.
-- When partition 1 recovers, its produce and consume counts start increasing again. Its failure count levels off once failures stop. Old latency quantile gauges can retain their last value when the window empties.
+- When partition 1 recovers, its produce and consume counts start increasing again. Its failure count levels off once failures stop. Each expired quantile pair returns on the first refresh with a fresh sample for that family.
 
-Check fetch failure rates alongside those changes. Overload and ordinary producer errors can also raise produce failures. Check the current topic assignment before identifying the broker because partition numbers can map to different brokers after reconciliation.
+Check `kmon_consume_message_failure_count` rates alongside those changes. Overload and ordinary producer errors can also raise produce failures. Check the current Kafka topic assignment before identifying the broker because partition numbers can map to different brokers after reconciliation. Mirror mode combines all sources under `partition="0"`, so it cannot isolate a stalled source.
 
 ### How capacity and recovery work
 

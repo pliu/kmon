@@ -60,10 +60,27 @@ Use integer milliseconds. Zero duration is valid. Let send denote the encoded wi
 
 Only `recordObservation` credits consume success and its three windows, including release of a held observation. The [poll path](fetch-recovery.md) counts errors separately. A mixed result can increase both counters for different events. Logging suppression and recovery coalescing never suppress a failure increment.
 
-`internal/stats.Stats` keeps a mutex, an insertion-ordered ring, a running sum and a ranked red-black tree with multiplicities. Expire observations older than the window on insertion and access. The zero-based rank is the floor of (count - 1) × percentile / 100. Empty windows have no average or percentile. Every second update `kmon_producer_ack_quantile`, `kmon_p2b_message_latency_quantile`, `kmon_b2c_message_latency_quantile` and `kmon_e2e_message_latency_quantile` at p50 and p99. Empty windows retain the last gauge value. Process counters survive monitor replacement.
+`internal/stats.Stats` keeps a mutex, an insertion-ordered ring, a running sum and a ranked red-black tree with multiplicities. Expire observations older than the window on insertion and access. The zero-based rank is the floor of (count - 1) × percentile / 100. Empty windows have no average or percentile.
+
+After warmup, refresh each family independently every second at each measurement index. Each gauge carries the decimal `partition` label and a `quantile` label of `p50` or `p99`.
+
+| Latency family | Gauge |
+| --- | --- |
+| Acknowledgement | `kmon_producer_ack_quantile` |
+| Producer-to-broker | `kmon_p2b_message_latency_quantile` |
+| Broker-to-consumer | `kmon_b2c_message_latency_quantile` |
+| End-to-end | `kmon_e2e_message_latency_quantile` |
+
+The first refresh that finds an empty window removes both series for that family and partition. The first refresh with fresh samples publishes both again. With one observation, both quantiles equal that sample, including 0 ms. Timely acknowledgements can keep their pair current while consumption stalls and the other three pairs expire.
+
+Sample age starts at insertion into the window, independently of the five-second delivery deadline from probe admission. The default `statsWindowSeconds` is 60. [`TestQuantileRefresh`](../../../../pkg/kmon/quantile_refresh_test.go) uses a five-second window and whole-second refreshes. The stalled partition's last samples at second 0 still count at second 5. All four pairs disappear at second 6. In the test, fresh samples arrive just in time for the refresh at second 8, which restores all four pairs.
+
+On stop or confirmed withdrawal, immediately clear every pair the outgoing monitor still owns, including those for dropped partitions. Cleanup precedes replacement and does not wait for client shutdown. A late refresh from the old monitor cannot change the replacement's gauges. [`TestQuantileLifecycle`](../../../../pkg/kmon/quantile_lifecycle_test.go) covers this handoff even when the partition count shrinks. All four success and failure counters remain cumulative within the process across expiry and replacement, including for removed partitions.
 
 ### README guidance for operators
 
-Replace the statement that fetch errors can increment the consume count. Explain how rates of `kmon_consume_message_count` track eligible local observations and `kmon_consume_message_failure_count` tracks each surfaced Kafka fetch error, including repeats during one logged incident. Explain the error-only backoff, early producer identity check, adoption of a compatible replacement, automatic recreation after confirmed absence and consumer-only recovery for an externally restored mirror destination. Mention that a new monitor warms up for three seconds and old gauges may persist until fresh samples arrive.
+Explain that on a successful scrape a missing `p50` and `p99` pair means kmon exports no current quantile for that family and partition. A visible 0 ms is a valid measurement. A pair can be absent before the first populated refresh, after expiry, during a repair gap or warmup, or after partition removal. Scrapes can overlap a refresh or withdrawal, so operators may see the change on a later scrape. Removing gauges leaves Prometheus history intact.
 
-Keep the stalled partition example. Compare produce failures, acknowledgements, consumes and fetch failures across the same interval. Flat successes with rising produce failures on one partition alongside advancing peers can indicate a stall. Overload and ordinary producer errors can also cause failures. Check the current Kafka assignment before identifying the broker. Mirror mode aggregates successes, failures and windows under `partition="0"`, so it cannot isolate the stalled source.
+Explain how rates of `kmon_consume_message_count` track eligible local observations and `kmon_consume_message_failure_count` tracks each surfaced Kafka fetch error, including repeats during one logged incident. Explain the error-only backoff, early producer identity check, adoption of a compatible replacement and automatic recreation after confirmed absence. Each replacement monitor starts with empty windows and a three-second warmup. Warmup probes can contribute acknowledgements, but their records contribute no consume counts or latency samples. Renewing only the consumer subscription for an externally restored mirror destination preserves the monitor and its windows.
+
+Keep the stalled partition example. Compare rates or deltas for produce failures, acknowledgements, consumes and fetch failures over the same interval on the affected partition and healthy peers. Flat successes with rising produce failures on partition 1 while partitions 0 and 2 advance can indicate a stall. On recovery, successes resume and each expired pair returns on its first populated refresh. Missing quantiles alone cannot identify a failed broker. Overload and ordinary producer errors can also cause failures. Check the current Kafka assignment before identifying the broker. Mirror mode aggregates successes, failures and windows under `partition="0"`, so it cannot isolate the stalled source.
