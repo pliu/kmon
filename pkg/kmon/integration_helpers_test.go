@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -463,16 +464,98 @@ func observeMonitor(m *Monitor, partitions int, mirror bool) (monitorObservation
 	return o, nil
 }
 
-// Retain the existing sample delays until the sample checks are migrated.
-func (f *integrationFixture) sampleDelay(t *testing.T, delay time.Duration) {
-	t.Helper()
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-f.returned:
-		t.Fatalf("%s: %s returned unexpectedly", f.topic, f.owner)
-	case <-f.work.Done():
-		t.Fatalf("%s: waiting for samples: %v", f.topic, f.work.Err())
+type serviceObservation struct {
+	id      kadm.TopicID
+	monitor *Monitor
+	stats   monitorObservation
+}
+
+func (o serviceObservation) String() string {
+	return fmt.Sprintf("id=%s monitor=%p UUID=%q", o.id, o.monitor, o.stats.uuid)
+}
+
+type serviceTarget struct {
+	samples  bool
+	previous []serviceObservation
+}
+
+func (p *integrationPhase) observeService(ctx context.Context, current func() *Monitor, target serviceTarget) (serviceObservation, bool, error) {
+	m := current()
+	td, readErr := p.observeTopic(ctx)
+	stats, structureErr := observeMonitor(m, 3, false)
+	after := current()
+	obs := serviceObservation{id: td.ID, monitor: m, stats: stats}
+
+	detail := fmt.Sprintf("monitor=%p %s", m, stats)
+	if m != after {
+		detail += fmt.Sprintf(" changed during read to %p", after)
+		if after != nil {
+			detail += fmt.Sprintf(" UUID=%q", after.instanceUUID)
+		}
 	}
+	if structureErr != nil {
+		return obs, false, fmt.Errorf("%w (%s), metadata error: %v", structureErr, detail, readErr)
+	}
+	if readErr != nil {
+		return obs, false, fmt.Errorf("%w (%s)", readErr, detail)
+	}
+	// Keep the last complete snapshot even if the final request times out.
+	p.observed += " " + detail
+	if m == nil || m != after || !topicReady(td, 3, 1) {
+		return obs, false, nil
+	}
+	for _, old := range target.previous {
+		if td.ID == old.id || m == old.monitor || stats.uuid == old.stats.uuid {
+			return obs, false, nil
+		}
+	}
+	return obs, !target.samples || stats.samplesReady, nil
+}
+
+func (p *integrationPhase) waitService(current func() *Monitor, target serviceTarget) (serviceObservation, error) {
+	var result serviceObservation
+	want := fmt.Sprintf("3 ready partitions with one replica, fresh topic ID, normal monitor with fresh pointer and UUID, previous=%v require all samples=%t", target.previous, target.samples)
+	err := p.read(want, func(ctx context.Context) (bool, error) {
+		obs, ready, err := p.observeService(ctx, current, target)
+		if ready {
+			result = obs
+		}
+		return ready, err
+	})
+	return result, err
+}
+
+func (p *integrationPhase) withFaultGuard(mu *sync.Mutex, fault func() error) error {
+	// Arrange release before polling because poll can see cancellation
+	// between a successful TryLock and its return.
+	locked := false
+	defer func() {
+		if locked {
+			mu.Unlock()
+		}
+	}()
+	err := p.poll("reconciliation lock", func() (bool, error) {
+		locked = mu.TryLock()
+		return locked, nil
+	})
+	if err != nil {
+		return fmt.Errorf("reconciliation busy=%t: %w", !locked, err)
+	}
+	if err := fault(); err != nil {
+		return fmt.Errorf("reconciliation lock held: %w", err)
+	}
+	return nil
+}
+
+func (p *integrationPhase) createFourPartitions() error {
+	configs := map[string]*string{"min.insync.replicas": kadm.StringPtr("1")}
+	return p.poll("create four partitions", func() (bool, error) {
+		p.setWriteTimeout()
+		_, err := p.f.admin.CreateTopic(p.ctx, 4, 1, configs, p.f.topic)
+		p.lastErr = err
+		if errors.Is(err, kerr.TopicAlreadyExists) {
+			return false, nil
+		}
+		return err == nil, err
+	})
 }
