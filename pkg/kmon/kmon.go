@@ -2,13 +2,16 @@ package kmon
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 
 	"github.com/phuslu/log"
 	"github.com/pliu/kmon/pkg/config"
 )
 
 type KMon struct {
-	monitor           *Monitor
+	monitor           atomic.Pointer[Monitor]
+	monitorWG         sync.WaitGroup // Wait only after Start returns and callbacks have stopped.
 	topicManager      *TopicManager
 	cfg               *config.KMonConfig
 	rootCtx           context.Context
@@ -35,9 +38,15 @@ func (k *KMon) Start() {
 	k.topicManager.Start(k.rootCtx)
 }
 
+func (k *KMon) currentMonitor() *Monitor {
+	return k.monitor.Load()
+}
+
 func (k *KMon) changeDetectedCallback() {
+	k.monitor.Store(nil)
 	if k.monitorCancelFunc != nil {
 		k.monitorCancelFunc()
+		k.monitorCancelFunc = nil
 	}
 }
 
@@ -46,8 +55,12 @@ func (k *KMon) doneReconcilingCallback(numPartitions int) {
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to create monitor instance")
 	}
-	k.monitor = monitor
 	monitorCtx, monitorCancel := context.WithCancel(k.rootCtx)
 	k.monitorCancelFunc = monitorCancel
-	go k.monitor.Start(monitorCtx)
+	k.monitorWG.Add(1)
+	k.monitor.Store(monitor)
+	go func() {
+		defer k.monitorWG.Done()
+		monitor.Start(monitorCtx)
+	}()
 }

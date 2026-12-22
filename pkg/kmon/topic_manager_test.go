@@ -1,0 +1,120 @@
+package kmon
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pliu/kmon/internal/set"
+	"github.com/pliu/kmon/pkg/config"
+	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kmsg"
+)
+
+// Signal when the delay actually selects on cancellation.
+type delayContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (ctx *delayContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.entered) })
+	return ctx.Context.Done()
+}
+
+func TestTopicManagerCancellation(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("before metadata or lock", func(t *testing.T) {
+		tm := &TopicManager{}
+		tm.reconcileMu.Lock()
+		defer tm.reconcileMu.Unlock()
+		for _, wait := range []func(context.Context) error{
+			tm.waitUntilTopicExists, tm.waitUntilTopicNoLongerExists, tm.maybeReconcileTopic,
+		} {
+			result := make(chan error, 1)
+			go func() { result <- wait(cancelled) }()
+			require.ErrorIs(t, await(t, result), context.Canceled)
+		}
+	})
+
+	t.Run("cancelled start closes admin and failed pass unlocks", func(t *testing.T) {
+		tm, err := NewTopicManagerFromConfig(&config.KMonConfig{
+			ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:19092"}},
+			ProducerMonitoringTopic: "cancelled",
+		})
+		require.NoError(t, err)
+		runPromptly(t, func() { tm.Start(cancelled) })
+		require.ErrorIs(t, tm.client.Context().Err(), context.Canceled)
+
+		// A closed client fails the first request after acquiring the lock.
+		result := make(chan error, 1)
+		go func() { result <- tm.maybeReconcileTopic(context.Background()) }()
+		require.Error(t, await(t, result))
+		require.True(t, tm.reconcileMu.TryLock())
+		tm.reconcileMu.Unlock()
+	})
+
+	t.Run("during retry", func(t *testing.T) {
+		parent, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx := &delayContext{Context: parent, entered: make(chan struct{})}
+		result := make(chan error, 1)
+		go func() { result <- waitForDelay(ctx, time.Hour) }()
+		await(t, ctx.entered)
+		cancel()
+		require.ErrorIs(t, await(t, result), context.Canceled)
+	})
+}
+
+func TestTopicManagerCreateResponse(t *testing.T) {
+	response := func(code int16, detail *string) *kmsg.CreateTopicsResponse {
+		return &kmsg.CreateTopicsResponse{Topics: []kmsg.CreateTopicsResponseTopic{
+			{ErrorCode: code, ErrorMessage: detail},
+		}}
+	}
+	transportErr := errors.New("request failed")
+	detail := "invalid assignment"
+	for _, tc := range []struct {
+		name       string
+		resp       *kmsg.CreateTopicsResponse
+		requestErr error
+		wantErr    error
+		wantText   string
+	}{
+		{name: "created", resp: response(0, nil)},
+		{name: "already exists", resp: response(kerr.TopicAlreadyExists.Code, nil)},
+		{name: "request failed", resp: response(0, nil), requestErr: transportErr, wantErr: transportErr},
+		{name: "missing response", wantText: "missing"},
+		{name: "no topics", resp: &kmsg.CreateTopicsResponse{}, wantText: "response: 0"},
+		{name: "multiple topics", resp: &kmsg.CreateTopicsResponse{Topics: make([]kmsg.CreateTopicsResponseTopic, 2)}, wantText: "response: 2"},
+		{name: "with detail", resp: response(kerr.InvalidReplicaAssignment.Code, &detail), wantErr: kerr.InvalidReplicaAssignment, wantText: detail},
+		{name: "without detail", resp: response(kerr.InvalidTopicException.Code, nil), wantErr: kerr.InvalidTopicException},
+		{name: "unknown code", resp: response(12345, nil), wantText: "12345"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := set.NewSet[int32]()
+			brokers := set.NewSet[int32]()
+			brokers.Add(1)
+			tm := &TopicManager{previousBrokerSet: old}
+			err := tm.handleCreateResponse(tc.resp, tc.requestErr, brokers)
+			if tc.wantErr == nil && tc.wantText == "" {
+				require.NoError(t, err)
+				require.Same(t, brokers, tm.previousBrokerSet)
+				return
+			}
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			if tc.wantText != "" {
+				require.ErrorContains(t, err, tc.wantText)
+			}
+			require.Same(t, old, tm.previousBrokerSet)
+		})
+	}
+}

@@ -33,14 +33,24 @@ func TestKMonIntegration(t *testing.T) {
 	kmon.topicManager.reconciliationInterval = 20 * time.Second
 
 	_, _ = kmon.topicManager.admClient.DeleteTopics(ctx, topic)
-	kmon.topicManager.waitUntilTopicNoLongerExists(ctx)
+	require.NoError(t, kmon.topicManager.waitUntilTopicNoLongerExists(ctx))
 
-	go kmon.Start()
+	done := make(chan struct{})
+	go func() {
+		kmon.Start()
+		kmon.monitorWG.Wait()
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		await(t, done)
+	}()
 
-	kmon.topicManager.waitUntilTopicExists(ctx)
+	require.NoError(t, kmon.topicManager.waitUntilTopicExists(ctx))
 	time.Sleep(1 * time.Second)
 
-	first_uuid := kmon.monitor.instanceUUID
+	first := kmon.currentMonitor()
+	require.NotNil(t, first)
 	numPartitions, err := kmon.topicManager.getTopicNumPartitions(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 3, numPartitions)
@@ -48,21 +58,24 @@ func TestKMonIntegration(t *testing.T) {
 	time.Sleep(15 * time.Second)
 
 	for partition := range numPartitions {
-		require.Greater(t, kmon.monitor.e2eStats[partition].Len(), 0)
-		require.Greater(t, kmon.monitor.b2cStats[partition].Len(), 0)
-		require.Greater(t, kmon.monitor.p2bStats[partition].Len(), 0)
-		require.Greater(t, kmon.monitor.producerAckStats[partition].Len(), 0)
+		require.Greater(t, first.e2eStats[partition].Len(), 0)
+		require.Greater(t, first.b2cStats[partition].Len(), 0)
+		require.Greater(t, first.p2bStats[partition].Len(), 0)
+		require.Greater(t, first.producerAckStats[partition].Len(), 0)
 	}
+	require.Same(t, first, kmon.currentMonitor())
 
 	_, _ = kmon.topicManager.admClient.DeleteTopics(ctx, topic)
-	kmon.topicManager.waitUntilTopicNoLongerExists(ctx)
-	kmon.topicManager.waitUntilTopicExists(ctx)
+	require.NoError(t, kmon.topicManager.waitUntilTopicNoLongerExists(ctx))
+	require.NoError(t, kmon.topicManager.waitUntilTopicExists(ctx))
 	time.Sleep(1 * time.Second)
-	second_uuid := kmon.monitor.instanceUUID
-	require.NotEqual(t, first_uuid, second_uuid)
+	second := kmon.currentMonitor()
+	require.NotNil(t, second)
+	require.NotEqual(t, first.instanceUUID, second.instanceUUID)
 	numPartitions, err = kmon.topicManager.getTopicNumPartitions(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 3, numPartitions)
+	require.Same(t, second, kmon.currentMonitor())
 
 	minInsyncReplicas := "1"
 	topicConfigs := map[string]*string{
@@ -70,25 +83,27 @@ func TestKMonIntegration(t *testing.T) {
 	}
 
 	_, _ = kmon.topicManager.admClient.DeleteTopics(ctx, topic)
-	kmon.topicManager.waitUntilTopicNoLongerExists(ctx)
+	require.NoError(t, kmon.topicManager.waitUntilTopicNoLongerExists(ctx))
 	_, _ = kmon.topicManager.admClient.CreateTopics(ctx, 4, 1, topicConfigs, topic)
 	defer kmon.topicManager.admClient.DeleteTopics(ctx, topic)
-	kmon.topicManager.waitUntilTopicExists(ctx)
+	require.NoError(t, kmon.topicManager.waitUntilTopicExists(ctx))
 	numPartitions, err = kmon.topicManager.getTopicNumPartitions(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 4, numPartitions)
 
 	time.Sleep(25 * time.Second)
 
-	third_uuid := kmon.monitor.instanceUUID
-	require.NotEqual(t, second_uuid, third_uuid)
+	third := kmon.currentMonitor()
+	require.NotNil(t, third)
+	require.NotEqual(t, second.instanceUUID, third.instanceUUID)
 	numPartitions, err = kmon.topicManager.getTopicNumPartitions(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 3, numPartitions)
 	for partition := range numPartitions {
-		require.Greater(t, kmon.monitor.e2eStats[partition].Len(), 0)
-		require.Greater(t, kmon.monitor.b2cStats[partition].Len(), 0)
-		require.Greater(t, kmon.monitor.p2bStats[partition].Len(), 0)
-		require.Greater(t, kmon.monitor.producerAckStats[partition].Len(), 0)
+		require.Greater(t, third.e2eStats[partition].Len(), 0)
+		require.Greater(t, third.b2cStats[partition].Len(), 0)
+		require.Greater(t, third.p2bStats[partition].Len(), 0)
+		require.Greater(t, third.producerAckStats[partition].Len(), 0)
 	}
+	require.Same(t, third, kmon.currentMonitor())
 }

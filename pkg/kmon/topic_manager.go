@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/phuslu/log"
@@ -18,6 +19,7 @@ import (
 
 // TODO: Figure out how topic manager manages topics across clusters for cross-cluster measurement
 type TopicManager struct {
+	reconcileMu             sync.Mutex
 	client                  *kgo.Client
 	admClient               *kadm.Client
 	topicName               string
@@ -49,10 +51,15 @@ func (tm *TopicManager) Start(ctx context.Context) {
 	ticker := time.NewTicker(tm.reconciliationInterval)
 	defer ticker.Stop()
 
-	for {
+	for ctx.Err() == nil {
 		if err := tm.maybeReconcileTopic(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			log.Error().Err(err).Msg("failed to reconcile topic - retrying in 5s")
-			time.Sleep(5 * time.Second)
+			if err := waitForDelay(ctx, 5*time.Second); err != nil {
+				return
+			}
 			continue
 		}
 		select {
@@ -64,7 +71,26 @@ func (tm *TopicManager) Start(ctx context.Context) {
 	}
 }
 
+func waitForDelay(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return ctx.Err()
+}
+
 func (tm *TopicManager) maybeReconcileTopic(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tm.reconcileMu.Lock()
+	defer tm.reconcileMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	log.Info().Msg("Checking whether to reconcile topic")
 
 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, 1*time.Minute)
@@ -125,14 +151,26 @@ func (tm *TopicManager) createTopic(ctx context.Context, brokerIDs *set.Set[int3
 	createTopicsRequest.Topics = append(createTopicsRequest.Topics, topic)
 
 	resp, err := createTopicsRequest.RequestWith(ctx, tm.client)
-	if err != nil && !errors.Is(err, kerr.TopicAlreadyExists) {
+	return tm.handleCreateResponse(resp, err, brokerIDs)
+}
+
+func (tm *TopicManager) handleCreateResponse(resp *kmsg.CreateTopicsResponse, err error, brokerIDs *set.Set[int32]) error {
+	if err != nil {
 		return err
+	}
+	if resp == nil {
+		return errors.New("missing create topics response")
 	}
 	if len(resp.Topics) != 1 {
 		return fmt.Errorf("unexpected number of topics in response: %d", len(resp.Topics))
 	}
-	if resp.Topics[0].ErrorCode != 0 && resp.Topics[0].ErrorCode != kerr.TopicAlreadyExists.Code {
-		return fmt.Errorf("failed to create topic: %s", *resp.Topics[0].ErrorMessage)
+	topic := resp.Topics[0]
+	if topic.ErrorCode != 0 && topic.ErrorCode != kerr.TopicAlreadyExists.Code {
+		err := fmt.Errorf("failed to create topic (code %d): %w", topic.ErrorCode, kerr.ErrorForCode(topic.ErrorCode))
+		if topic.ErrorMessage != nil {
+			return fmt.Errorf("%w: %s", err, *topic.ErrorMessage)
+		}
+		return err
 	}
 
 	tm.previousBrokerSet = brokerIDs
@@ -170,36 +208,31 @@ func (tm *TopicManager) generatePartitionAssignment(brokerIDs *set.Set[int32]) [
 	return replicaAssignments
 }
 
-// This waits for 5 successes as each ListTopics is a metadata call to a random broker.
-// Writes (e.g., create, delete) go through the coordinator but take time to propogate to other brokers, resulting in eventual consistency.
 func (tm *TopicManager) waitUntilTopicExists(ctx context.Context) error {
-	for i := 0; i < 5; {
-		topics, err := tm.admClient.ListTopics(ctx, tm.topicName)
-		if err == nil {
-			td, exists := topics[tm.topicName]
-			if exists && td.Err == nil {
-				i += 1
-			}
-		} else if errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	return nil
+	return tm.waitForTopicState(ctx, true)
 }
 
 func (tm *TopicManager) waitUntilTopicNoLongerExists(ctx context.Context) error {
-	for i := 0; i < 5; {
-		topics, err := tm.admClient.ListTopics(ctx)
-		if err == nil {
-			td, exists := topics[tm.topicName]
-			if !exists || errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
-				i += 1
-			}
-		} else if errors.Is(err, context.DeadlineExceeded) {
+	return tm.waitForTopicState(ctx, false)
+}
+
+// Metadata comes from a random broker. Allow time for writes to propagate
+// and require five observations of the requested state.
+func (tm *TopicManager) waitForTopicState(ctx context.Context, wantExists bool) error {
+	for sightings := 0; sightings < 5; {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		time.Sleep(200 * time.Millisecond)
+		numPartitions, err := tm.getTopicNumPartitions(ctx)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if err == nil && (numPartitions > 0) == wantExists {
+			sightings++
+		}
+		if err := waitForDelay(ctx, 200*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	return nil
 }
