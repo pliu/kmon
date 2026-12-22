@@ -51,7 +51,7 @@ func (m *Monitor) consumeLoop(ctx context.Context) {
 	delay := initialDelay
 	for ctx.Err() == nil {
 		fetches := m.consumerClient.PollFetches(ctx)
-		if ctx.Err() != nil || (fetches.IsClientClosed() && fetches.Empty()) {
+		if ctx.Err() != nil {
 			return
 		}
 
@@ -101,7 +101,7 @@ func (m *Monitor) waitAfterErrors(ctx context.Context, delay time.Duration, stal
 
 // Only consumeLoop touches the current consumer until teardown joins it.
 func (m *Monitor) renewMirrorConsumer(ctx context.Context, state *fetchState) {
-	if m.consumerFactory == nil || m.consumerClient == m.producerClient || ctx.Err() != nil {
+	if m.consumerFactory == nil || ctx.Err() != nil {
 		return
 	}
 	r := &state.renewal

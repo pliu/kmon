@@ -113,6 +113,7 @@ func TestIntegrationFixture(t *testing.T) {
 		require.Equal(t, false, client.OptValue(kgo.AllowAutoTopicCreation))
 	})
 	t.Run("transient metadata connection errors", func(t *testing.T) {
+		t.Parallel()
 		f, s := stubFixture(t)
 		s.list = func(context.Context, string) (kadm.TopicDetails, error) {
 			if len(s.events) == 1 {
@@ -159,6 +160,7 @@ func TestIntegrationFixture(t *testing.T) {
 		require.Equal(t, []string{"list test", "close"}, s.events)
 	})
 	t.Run("request and partition errors do not prove absence", func(t *testing.T) {
+		t.Parallel()
 		f, s := stubFixture(t)
 		s.list = func(context.Context, string) (kadm.TopicDetails, error) {
 			switch len(s.events) {
@@ -168,12 +170,32 @@ func TestIntegrationFixture(t *testing.T) {
 				return kadm.TopicDetails{"test": {Topic: "test", Partitions: kadm.PartitionDetails{
 					0: {Topic: "test", Err: kerr.UnknownTopicOrPartition},
 				}}}, nil
+			case 3:
+				return kadm.TopicDetails{"test": {Topic: "test", ID: kadm.TopicID{1}, Err: kerr.UnknownTopicOrPartition}}, nil
 			default:
 				return kadm.TopicDetails{"test": fixtureLayout()}, nil
 			}
 		}
 		require.ErrorContains(t, f.reserve(), "collision")
-		require.Len(t, s.events, 3)
+		require.Len(t, s.events, 4)
+		require.False(t, f.topics[0].owned)
+	})
+	t.Run("topic ID propagates before layout", func(t *testing.T) {
+		t.Parallel()
+		f, s := stubFixture(t)
+		topic := f.topics[0]
+		s.list = func(context.Context, string) (kadm.TopicDetails, error) {
+			td := fixtureLayout()
+			if len(s.events) == 1 {
+				td.Err, td.Partitions = kerr.UnknownTopicOrPartition, nil
+			}
+			return kadm.TopicDetails{"test": td}, nil
+		}
+		p := topic.phase("visibility", time.Second)
+		defer p.cancel()
+		require.NoError(t, p.ready(3, 1, kadm.TopicID{}))
+		require.Len(t, s.events, 2)
+		require.Equal(t, fixtureLayout(), topic.last)
 	})
 	for _, tc := range []struct {
 		name  string
@@ -182,7 +204,7 @@ func TestIntegrationFixture(t *testing.T) {
 		want  string
 	}{
 		{"missing response", nil, nil, "malformed"},
-		{"contradictory absence", kadm.TopicDetails{"test": {Topic: "test", ID: kadm.TopicID{1}, Err: kerr.UnknownTopicOrPartition}}, nil, "malformed"},
+		{"absence with partitions", kadm.TopicDetails{"test": {Topic: "test", Err: kerr.UnknownTopicOrPartition, Partitions: fixtureLayout().Partitions}}, nil, "malformed"},
 		{"wrong detail name", kadm.TopicDetails{"test": {Topic: "other", Err: kerr.UnknownTopicOrPartition}}, nil, "malformed"},
 		{"wrong name", kadm.TopicDetails{"other": {Topic: "other", Err: kerr.UnknownTopicOrPartition}}, nil, "malformed"},
 		{"request error", nil, kerr.ClusterAuthorizationFailed, "CLUSTER_AUTHORIZATION_FAILED"},
@@ -220,6 +242,7 @@ func TestIntegrationFixture(t *testing.T) {
 		}
 	})
 	t.Run("retry reads and stale ID", func(t *testing.T) {
+		t.Parallel()
 		f, s := stubFixture(t)
 		p := f.topics[0].phase("retry", 5*time.Second)
 		defer p.cancel()
@@ -266,6 +289,7 @@ func TestIntegrationFixture(t *testing.T) {
 		require.Len(t, s.events, 1)
 	})
 	t.Run("last observation survives timeout", func(t *testing.T) {
+		t.Parallel()
 		f, s := stubFixture(t)
 		p := f.topics[0].phase("replacement", 250*time.Millisecond)
 		defer p.cancel()
@@ -282,14 +306,6 @@ func TestIntegrationFixture(t *testing.T) {
 		require.Len(t, s.events, 2)
 		require.ErrorContains(t, err, "observed=id="+td.ID.String())
 		require.ErrorContains(t, err, "last Kafka error=context deadline exceeded")
-	})
-	t.Run("initial create collision", func(t *testing.T) {
-		f, s := stubFixture(t)
-		s.createErr = kerr.TopicAlreadyExists
-		require.ErrorIs(t, f.topics[0].createInitial(1, 1), s.createErr)
-		require.False(t, f.topics[0].owned)
-		require.NoError(t, f.shutdown(time.Second, time.Second))
-		require.Equal(t, []string{"create test", "close"}, s.events)
 	})
 	t.Run("ambiguous create", func(t *testing.T) {
 		f, s := stubFixture(t)
@@ -337,7 +353,7 @@ func TestIntegrationFixture(t *testing.T) {
 		f.topics[0].owned = true
 		s.deleteErr = errors.New("delete failed")
 		f.start("monitor", func() {}, nil)
-		<-f.returned
+		await(t, f.returned)
 		err := f.shutdown(time.Second, time.Second)
 		require.ErrorContains(t, err, "monitor returned")
 		require.ErrorIs(t, err, s.deleteErr)
@@ -451,6 +467,7 @@ func TestIntegrationFixture(t *testing.T) {
 		{"do not retry competing creation", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f, s := stubFixture(t, "source", "destination")
 			topic := f.topics[1]
 			topic.owned = true
@@ -517,6 +534,7 @@ func TestIntegrationFixture(t *testing.T) {
 		require.Equal(t, []string{"delete source", "list source", "delete destination", "list destination", "close"}, s.events)
 	})
 	t.Run("unjoined writer protects both names", func(t *testing.T) {
+		t.Parallel()
 		f, s := stubFixture(t, "source", "destination")
 		for _, topic := range f.topics {
 			topic.owned = true
@@ -526,7 +544,7 @@ func TestIntegrationFixture(t *testing.T) {
 		f.start("manager", func() { <-f.work.Done() }, nil)
 		err := f.shutdown(100*time.Millisecond, time.Second)
 		close(block)
-		<-relay.done
+		await(t, relay.done)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		for _, name := range []string{"source", "destination", "relay"} {
 			require.ErrorContains(t, err, name)
@@ -541,6 +559,7 @@ func TestIntegrationFixture(t *testing.T) {
 		{"first cleanup times out", context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f, s := stubFixture(t, "source", "destination")
 			for _, topic := range f.topics {
 				topic.owned = true
@@ -801,7 +820,7 @@ func testRelayContinuation(t *testing.T) {
 }
 
 func testRelayFailures(t *testing.T) {
-	for _, failure := range []string{"poll", "delivery", "wrong partition", "unconfirmed"} {
+	for _, failure := range []string{"poll", "delivery", "wrong partition", "nil acknowledgement", "unconfirmed"} {
 		t.Run(failure, func(t *testing.T) {
 			f, _ := stubFixture(t, "source", "destination")
 			r, c := stubRelay(t, f, 9)
@@ -817,6 +836,8 @@ func testRelayFailures(t *testing.T) {
 				switch failure {
 				case "delivery":
 					write.complete(&write.record, kerr.RequestTimedOut)
+				case "nil acknowledgement":
+					write.complete(nil, nil)
 				case "wrong partition":
 					write.record.Partition = 0
 					write.complete(&write.record, nil)
@@ -830,7 +851,7 @@ func testRelayFailures(t *testing.T) {
 				require.ErrorIs(t, r.worker.err, kerr.NotLeaderForPartition)
 			case "delivery":
 				require.ErrorIs(t, r.worker.err, kerr.RequestTimedOut)
-			case "wrong partition":
+			case "wrong partition", "nil acknowledgement":
 				require.ErrorContains(t, r.worker.err, "unexpected destination acknowledgement")
 			case "unconfirmed":
 				require.ErrorIs(t, r.worker.err, context.Canceled)

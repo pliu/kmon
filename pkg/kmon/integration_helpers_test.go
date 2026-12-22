@@ -359,10 +359,7 @@ func (p *integrationPhase) poll(want string, check func() (bool, error)) error {
 }
 
 func retryRead(err error) bool {
-	var op *net.OpError
-	return errors.Is(err, context.DeadlineExceeded) || kerr.IsRetriable(err) ||
-		kgo.IsRetryableBrokerErr(err) ||
-		(errors.As(err, &op) && op.Op == "dial" && !errors.Is(err, context.Canceled))
+	return retryableMetadataError(err) && !errors.Is(err, context.Canceled)
 }
 
 func (p *integrationPhase) read(want string, check func(context.Context) (bool, error)) error {
@@ -422,7 +419,7 @@ func (f *integrationFixture) reserve() error {
 }
 
 func describeTopic(td kadm.TopicDetail) string {
-	if errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
+	if errors.Is(td.Err, kerr.UnknownTopicOrPartition) && td.ID == (kadm.TopicID{}) && len(td.Partitions) == 0 {
 		return "absent"
 	}
 	var layout strings.Builder
@@ -434,8 +431,10 @@ func describeTopic(td kadm.TopicDetail) string {
 }
 
 func topicError(td kadm.TopicDetail) error {
-	if errors.Is(td.Err, kerr.UnknownTopicOrPartition) && td.ID != (kadm.TopicID{}) {
-		return fmt.Errorf("malformed absence with ID %s", td.ID)
+	if errors.Is(td.Err, kerr.UnknownTopicOrPartition) && td.ID != (kadm.TopicID{}) && len(td.Partitions) == 0 {
+		// During propagation Kafka can know the ID before it has the
+		// layout. Retry the read without accepting it as absence.
+		return fmt.Errorf("topic ID %s without layout: %w", td.ID, td.Err)
 	}
 	if td.Err != nil && !errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
 		return td.Err

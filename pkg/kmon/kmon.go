@@ -21,14 +21,24 @@ type KMon struct {
 }
 
 func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, error) {
-	topicManager, err := NewTopicManagerFromConfig(cfg)
+	// Keep the manager and all monitor generations on the same validated settings.
+	snapshot := *cfg
+	snapshot.ProducerKafkaConfig = cloneKafkaConfig(cfg.ProducerKafkaConfig)
+	snapshot.ConsumerKafkaConfig = cloneKafkaConfig(cfg.ConsumerKafkaConfig)
+
+	// Reject local monitor errors before the manager can replace a topic.
+	if _, _, err := validateMonitorConfig(&snapshot); err != nil {
+		return nil, err
+	}
+	topicManager, err := NewTopicManagerFromConfig(&snapshot)
 	if err != nil {
 		return nil, err
 	}
 
 	return &KMon{
 		topicManager: topicManager,
-		cfg:          cfg,
+		newMonitor:   NewMonitorFromConfig,
+		cfg:          &snapshot,
 		rootCtx:      ctx,
 	}, nil
 }
@@ -45,16 +55,16 @@ func (k *KMon) currentMonitor() *Monitor {
 	return k.monitor.Load()
 }
 
-func (k *KMon) activeIncident() incidentPair {
+func (k *KMon) activeIncident() *staleIncident {
 	m := k.currentMonitor()
 	if m == nil || m.isMirror {
-		return incidentPair{}
+		return nil
 	}
 	incident := m.incident.Load()
 	if incident == nil || k.currentMonitor() != m {
-		return incidentPair{}
+		return nil
 	}
-	return incidentPair{m, incident}
+	return incident
 }
 
 func (k *KMon) changeDetectedCallback() {
@@ -66,17 +76,11 @@ func (k *KMon) changeDetectedCallback() {
 }
 
 func (k *KMon) doneReconcilingCallback(numPartitions int) {
-	newMonitor := k.newMonitor
-	if newMonitor == nil {
-		newMonitor = NewMonitorFromConfig
-	}
-	monitor, err := newMonitor(k.cfg, numPartitions)
+	monitor, err := k.newMonitor(k.cfg, numPartitions)
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to create monitor instance")
 	}
-	if !monitor.isMirror && k.topicManager != nil {
-		monitor.wakeManager = k.topicManager.signalIncident
-	}
+	monitor.wakeManager = k.topicManager.signalIncident
 	monitorCtx, monitorCancel := context.WithCancel(k.rootCtx)
 	k.monitorCancelFunc = monitorCancel
 	k.monitorWG.Add(1)

@@ -30,11 +30,12 @@ func readMeasurementCounts(t *testing.T) measurementCounts {
 
 func (before measurementCounts) check(t *testing.T, m *Monitor, produced, failed, consumed [3]int) {
 	t.Helper()
-	requireProduceDeltas(t, m, before.produce, produced, failed)
+	after := readMeasurementCounts(t)
+	before.produce.check(t, m, after.produce, produced, failed)
 	if m.isMirror {
 		consumed = [3]int{consumed[0] + consumed[1] + consumed[2]}
 	}
-	before.checkConsumeDeltas(t, readMeasurementCounts(t), consumed, [3]int{})
+	before.checkConsumeDeltas(t, after, consumed, [3]int{})
 	for p, count := range consumed {
 		if m.isMirror && p != 0 {
 			require.NotContains(t, m.p2bStats, p)
@@ -66,6 +67,7 @@ func wireTime(t *testing.T, probe capturedProbe) time.Time {
 func TestProbeMeasurements(t *testing.T) {
 	for _, mirror := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mirror=%t", mirror), func(t *testing.T) {
+			t.Run("warmup", func(t *testing.T) { testWarmupMeasurements(t, mirror) })
 			t.Run("healthy batches", func(t *testing.T) { testHealthyMeasurements(t, mirror) })
 			t.Run("direct records", func(t *testing.T) {
 				client := newProbeClient()
@@ -96,6 +98,50 @@ func TestProbeMeasurements(t *testing.T) {
 	t.Run("concurrent delivery", testConcurrentDelivery)
 }
 
+func testWarmupMeasurements(t *testing.T, mirror bool) {
+	h := newMonitorHarness(t, mirror)
+	m := h.monitor
+	clock := useManualClock(m)
+	before := readMeasurementCounts(t)
+	h.start(t)
+	require.Equal(t, 3*time.Second, await(t, h.warming))
+	initial := h.producer.takeProbes(t, 3)
+	var buffered []*kgo.Record
+	for p, probe := range initial {
+		record := probe.record
+		record.Timestamp = wireTime(t, probe).Add(time.Millisecond)
+		if mirror {
+			record.Partition = 2
+		}
+		buffered = append(buffered, &record)
+		if p != 1 {
+			probe.complete(&probe.record, nil)
+		}
+	}
+	// Kafka has fetched the initial probes before the consumer starts polling.
+	h.consumer.sendFetches(t, kgo.Fetches{testFetch(kgo.FetchPartition{Records: buffered})})
+	clock.advance(t, 3*time.Second)
+	h.timer.Reset(0)
+	await(t, h.consumer.polling)
+	await(t, h.consumer.polling)
+	initial[1].complete(&kgo.Record{}, nil)
+	before.check(t, m, [3]int{1, 1, 1}, [3]int{}, [3]int{})
+
+	// A delayed mirror copy of a warmup probe must stay excluded. A real
+	// three-second delay on the next probe must still be measured.
+	m.publishProbe(h.ctx, 1)
+	next := h.producer.takeProbes(t, 1)[1]
+	next.complete(&next.record, nil)
+	record := next.record
+	record.Timestamp = wireTime(t, next).Add(2 * time.Millisecond)
+	clock.advance(t, 3*time.Second)
+	h.consumer.deliver(t, "topic", append(buffered, &record))
+	before.check(t, m, [3]int{1, 2, 1}, [3]int{}, [3]int{0, 1})
+	p := m.measurementPartition(1)
+	require.Equal(t, []int64{2998}, m.b2cStats[p].Values())
+	require.Equal(t, []int64{3000}, m.e2eStats[p].Values())
+}
+
 func testHealthyMeasurements(t *testing.T, mirror bool) {
 	client := newProbeClient()
 	m := NewMonitorWithClients(client, "topic", client, "id", 3, time.Second, 5*time.Minute, mirror)
@@ -110,6 +156,7 @@ func testHealthyMeasurements(t *testing.T, mirror bool) {
 		require.Nil(t, m.measurements)
 		require.Zero(t, clock.registrations())
 	})
+	client.holdCallbacks()
 	ctx := client.startTestConsumer(t, m)
 	for round := 1; round <= 3; round++ {
 		sent := clock.read()
@@ -234,7 +281,7 @@ func testFetchOrder(t *testing.T, mirror bool, outcome string) {
 
 func testMirrorRecovery(t *testing.T) {
 	client := newProbeClient()
-	client.mode = [3]submissionMode{holdCallback, holdCallback, holdCallback}
+	client.holdCallbacks()
 	m := newMonitorWithClients(client, "topic", client, "id", 3, time.Second, time.Minute, true, 5)
 	clock := useManualClock(m)
 	clock.now = time.Unix(0, -1) // Exercise the first timestamp and increments across the Unix epoch.
@@ -309,6 +356,7 @@ func testConcurrentDelivery(t *testing.T) {
 	clock := useManualClock(m)
 	before := readMeasurementCounts(t)
 	done := h.start(t)
+	h.finishWarmup(t)
 	probes := h.producer.takeProbes(t, 3)
 	clock.advance(t, 3*time.Millisecond)
 	// A fetch racing a timely callback must be observed exactly once in either order.
@@ -322,7 +370,7 @@ func testConcurrentDelivery(t *testing.T) {
 		probe.complete(&probe.record, err)
 		await(t, fetched)
 	}
-	before.check(t, m, [3]int{1}, [3]int{0, 1}, [3]int{1})
+	before.check(t, m, [3]int{2, 1, 1}, [3]int{0, 1}, [3]int{1})
 
 	probe := probes[2]
 	m.handleConsumedRecord(&probe.record, clock.read())
@@ -349,10 +397,10 @@ func testConcurrentDelivery(t *testing.T) {
 	await(t, done)
 	require.Nil(t, m.measurements)
 	require.Zero(t, clock.registrations())
-	before.check(t, m, [3]int{1}, [3]int{0, 1, 1}, [3]int{1})
+	before.check(t, m, [3]int{2, 1, 1}, [3]int{0, 1, 1}, [3]int{1})
 	probe.complete(&probe.record, nil)
 	m.handleConsumedRecord(&probe.record, clock.read())
-	before.check(t, m, [3]int{1}, [3]int{0, 1, 1}, [3]int{1})
+	before.check(t, m, [3]int{2, 1, 1}, [3]int{0, 1, 1}, [3]int{1})
 }
 
 func TestFailedProbeHistory(t *testing.T) {

@@ -374,10 +374,8 @@ func testIncidentBoundaries(t *testing.T, mirror bool) {
 	// Keep the subscription chosen by the constructor, but script all I/O.
 	m, err := NewMonitorFromConfig(cfg, 3)
 	require.NoError(t, err)
-	m.producerClient.Close()
-	if mirror {
-		m.consumerClient.Close()
-	}
+	m.closeClients()
+	m.consumerFactory = nil // Shared test client has no independent subscription.
 	client := newProbeClient()
 	m.producerClient, m.consumerClient = client, client
 	clock := useManualClock(m)
@@ -463,6 +461,7 @@ func testMixedFetch(t *testing.T, mirror bool) {
 		}
 		observe(i)
 	}
+	client.holdCallbacks()
 	ctx := client.startTestConsumer(t, m)
 	m.publishProbeBatch(ctx)
 	probes := client.takeProbes(t, 3)

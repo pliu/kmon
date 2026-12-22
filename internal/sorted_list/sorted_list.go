@@ -21,7 +21,6 @@ type sortedListNode struct {
 
 type SortedList struct {
 	root *sortedListNode
-	len  int
 }
 
 func NewSortedList() *SortedList {
@@ -29,15 +28,12 @@ func NewSortedList() *SortedList {
 }
 
 func (sl *SortedList) Len() int {
-	return sl.len
+	return nodeSize(sl.root)
 }
 
 // Keys returns all keys in ascending order, including duplicates.
 func (sl *SortedList) Keys() []int64 {
-	if sl.len == 0 {
-		return []int64{}
-	}
-	result := make([]int64, 0, sl.len)
+	result := make([]int64, 0, sl.Len())
 	sl.appendKeys(sl.root, &result)
 	return result
 }
@@ -53,38 +49,10 @@ func (sl *SortedList) appendKeys(node *sortedListNode, out *[]int64) {
 	sl.appendKeys(node.right, out)
 }
 
-// Merge inserts all keys from other into this sorted list.
-func (sl *SortedList) Merge(other *SortedList) {
-	if other == nil || other.root == nil {
-		return
-	}
-	if sl == other {
-		return
-	}
-	sl.mergeNode(other.root)
-}
-
-func (sl *SortedList) mergeNode(node *sortedListNode) {
-	if node == nil {
-		return
-	}
-	sl.mergeNode(node.left)
-	sl.insertCount(node.key, node.count)
-	sl.mergeNode(node.right)
-}
-
 // Insert adds a key occurrence to the structure.
 func (sl *SortedList) Insert(key int64) {
-	sl.insertCount(key, 1)
-}
-
-func (sl *SortedList) insertCount(key int64, count int) {
-	if count <= 0 {
-		return
-	}
 	if sl.root == nil {
-		sl.root = &sortedListNode{key: key, count: count, size: count, color: colorBlack}
-		sl.len += count
+		sl.root = &sortedListNode{key: key, count: 1, size: 1, color: colorBlack}
 		return
 	}
 
@@ -93,8 +61,7 @@ func (sl *SortedList) insertCount(key int64, count int) {
 	for current != nil {
 		parent = current
 		if key == current.key {
-			current.count += count
-			sl.len += count
+			current.count++
 			sl.recomputeSizes(current)
 			return
 		}
@@ -105,7 +72,7 @@ func (sl *SortedList) insertCount(key int64, count int) {
 		}
 	}
 
-	newNode := &sortedListNode{key: key, count: count, size: count, color: colorRed, parent: parent}
+	newNode := &sortedListNode{key: key, count: 1, size: 1, color: colorRed, parent: parent}
 	if key < parent.key {
 		parent.left = newNode
 	} else {
@@ -114,7 +81,6 @@ func (sl *SortedList) insertCount(key int64, count int) {
 
 	sl.recomputeSizes(newNode)
 	sl.insertFixup(newNode)
-	sl.len += count
 }
 
 // Delete removes one occurrence of key, reporting whether one was found.
@@ -128,21 +94,19 @@ func (sl *SortedList) Delete(key int64) bool {
 	if node.count > 1 {
 		node.count--
 		sl.recomputeSizes(node)
-		sl.len--
 		return true
 	}
 
 	sl.deleteNode(node)
-	sl.len--
 	return true
 }
 
 // GetByIndex returns the key stored at a 0-based position.
 func (sl *SortedList) GetByIndex(index int) (int64, bool) {
-	if index < 0 || index >= sl.len {
+	if index < 0 || index >= sl.Len() {
 		return 0, false
 	}
-	node, _ := sl.selectNode(sl.root, index)
+	node := sl.selectNode(sl.root, index)
 	if node == nil {
 		return 0, false
 	}
@@ -166,7 +130,7 @@ func (sl *SortedList) find(key int64) *sortedListNode {
 	return nil
 }
 
-func (sl *SortedList) selectNode(node *sortedListNode, index int) (*sortedListNode, int) {
+func (sl *SortedList) selectNode(node *sortedListNode, index int) *sortedListNode {
 	current := node
 	remaining := index
 	for current != nil {
@@ -177,12 +141,12 @@ func (sl *SortedList) selectNode(node *sortedListNode, index int) (*sortedListNo
 		}
 		remaining -= leftSize
 		if remaining < current.count {
-			return current, remaining
+			return current
 		}
 		remaining -= current.count
 		current = current.right
 	}
-	return nil, 0
+	return nil
 }
 
 func nodeSize(n *sortedListNode) int {
@@ -308,7 +272,7 @@ func (sl *SortedList) deleteNode(z *sortedListNode) {
 	// into z.
 	y := z
 	if z.left != nil && z.right != nil {
-		y = sl.successor(z)
+		y = sl.minimum(z.right)
 	}
 
 	// x takes y's place and may be nil, so y's parent is captured separately:
@@ -436,18 +400,6 @@ func (sl *SortedList) deleteFixup(x, parent *sortedListNode) {
 	if x != nil {
 		x.color = colorBlack
 	}
-}
-
-func (sl *SortedList) successor(x *sortedListNode) *sortedListNode {
-	if x.right != nil {
-		return sl.minimum(x.right)
-	}
-	y := x.parent
-	for y != nil && x == y.right {
-		x = y
-		y = y.parent
-	}
-	return y
 }
 
 func (sl *SortedList) minimum(x *sortedListNode) *sortedListNode {

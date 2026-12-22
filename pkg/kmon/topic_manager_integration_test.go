@@ -29,11 +29,9 @@ func checkDirectReconciliation(t *testing.T, topic *fixtureTopic) {
 	tm, err := NewTopicManagerFromConfig(topic.config())
 	require.NoError(t, err)
 	topic.f.onClose("direct manager admin", func() error {
-		tm.admClient.Close()
+		tm.admin.Close()
 		return nil
 	})
-	tm.changeDetectedCallback = func() {}
-	tm.doneReconcilingCallback = func(int) {}
 
 	before := topic.last
 	p := topic.phase("direct reconciliation", 12*time.Second)

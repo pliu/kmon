@@ -15,66 +15,16 @@
 // A Ring is not safe for concurrent use.
 package ring
 
-import (
-	"iter"
-	"math/bits"
-)
-
 // minCapacity is the smallest backing array allocated. Capacities are always
 // powers of two so that wrapping an index is a mask rather than a division.
 const minCapacity = 8
 
-// Ring is a growable FIFO queue. The zero value is an empty queue ready to
-// use; NewRingWithCapacity avoids the regrowth of filling one from empty.
-//
-// Capacity only ever grows. Pop leaves the vacated slot allocated for the
-// next Push to reuse, and Reset keeps the whole array, so a Ring holds
-// memory for the longest it has ever been rather than for its current
-// length. That reuse is what makes churn allocation-free.
+// Ring is a growable FIFO queue. Its zero value is ready to use.
+// Pop retains storage for subsequent pushes.
 type Ring[T any] struct {
 	buf  []T
 	head int // index of the oldest element
 	n    int // number of elements held
-}
-
-// NewRing returns an empty Ring. It is equivalent to new(Ring[T]) and exists
-// for symmetry with NewRingWithCapacity.
-func NewRing[T any]() *Ring[T] {
-	return &Ring[T]{}
-}
-
-// NewRingWithCapacity returns an empty Ring whose backing array can hold at
-// least capacity elements before it has to grow. The capacity is rounded up
-// to a power of two, with a floor of 8.
-func NewRingWithCapacity[T any](capacity int) *Ring[T] {
-	r := &Ring[T]{}
-	if capacity > 0 {
-		r.buf = make([]T, roundUpPow2(capacity))
-	}
-	return r
-}
-
-func roundUpPow2(n int) int {
-	if n <= minCapacity {
-		return minCapacity
-	}
-	return 1 << bits.Len(uint(n-1))
-}
-
-// Len returns the number of elements held.
-func (r *Ring[T]) Len() int { return r.n }
-
-// Cap returns how many elements the Ring can hold before it grows.
-func (r *Ring[T]) Cap() int { return len(r.buf) }
-
-// At returns the i-th oldest element, reporting false if i is out of range.
-// At(0) is the element Front and Pop return.
-func (r *Ring[T]) At(i int) (T, bool) {
-	if i < 0 || i >= r.n {
-		var zero T
-		return zero, false
-	}
-	return r.buf[(r.head+i)&(len(r.buf)-1)], true
 }
 
 // Front returns the oldest element without removing it, reporting false if
@@ -111,26 +61,6 @@ func (r *Ring[T]) Pop() (T, bool) {
 	r.head = (r.head + 1) & (len(r.buf) - 1)
 	r.n--
 	return v, true
-}
-
-// Reset removes every element, keeping the backing array for reuse. Slots
-// are zeroed for the same reason as in Pop.
-func (r *Ring[T]) Reset() {
-	clear(r.buf)
-	r.head = 0
-	r.n = 0
-}
-
-// All iterates from oldest to newest. The Ring must not be modified during
-// iteration.
-func (r *Ring[T]) All() iter.Seq[T] {
-	return func(yield func(T) bool) {
-		for i := range r.n {
-			if !yield(r.buf[(r.head+i)&(len(r.buf)-1)]) {
-				return
-			}
-		}
-	}
 }
 
 // grow doubles the capacity and unwraps the contents so the oldest element

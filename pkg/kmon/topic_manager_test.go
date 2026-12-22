@@ -10,7 +10,9 @@ import (
 	"github.com/pliu/kmon/internal/set"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -35,7 +37,11 @@ func TestTopicManagerCancellation(t *testing.T) {
 		tm.reconcileMu.Lock()
 		defer tm.reconcileMu.Unlock()
 		for _, wait := range []func(context.Context) error{
-			tm.waitUntilTopicExists, tm.waitUntilTopicNoLongerExists, tm.maybeReconcileTopic,
+			tm.maybeReconcileTopic,
+			func(ctx context.Context) error {
+				_, err := tm.getTopicNumPartitions(ctx)
+				return err
+			},
 		} {
 			result := make(chan error, 1)
 			go func() { result <- wait(cancelled) }()
@@ -50,7 +56,8 @@ func TestTopicManagerCancellation(t *testing.T) {
 		})
 		require.NoError(t, err)
 		runPromptly(t, func() { tm.Start(cancelled) })
-		require.ErrorIs(t, tm.client.Context().Err(), context.Canceled)
+		client := tm.admin.(kafkaTopicAdmin).Requestor.(*kgo.Client)
+		require.ErrorIs(t, client.Context().Err(), context.Canceled)
 
 		// A closed client fails the first request after acquiring the lock.
 		result := make(chan error, 1)
@@ -75,7 +82,7 @@ func TestTopicManagerCancellation(t *testing.T) {
 func TestTopicManagerCreateResponse(t *testing.T) {
 	response := func(code int16, detail *string) *kmsg.CreateTopicsResponse {
 		return &kmsg.CreateTopicsResponse{Topics: []kmsg.CreateTopicsResponseTopic{
-			{ErrorCode: code, ErrorMessage: detail},
+			{Topic: identityTopic, TopicID: kadm.TopicID{2}, ErrorCode: code, ErrorMessage: detail},
 		}}
 	}
 	transportErr := errors.New("request failed")
@@ -101,11 +108,15 @@ func TestTopicManagerCreateResponse(t *testing.T) {
 			old := set.NewSet[int32]()
 			brokers := set.NewSet[int32]()
 			brokers.Add(1)
-			tm := &TopicManager{previousBrokerSet: old}
+			tm := &TopicManager{topicName: identityTopic, previousBrokerSet: old}
+			prior := kadm.TopicID{1}
+			tm.ids.rememberCandidate(prior)
 			err := tm.handleCreateResponse(tc.resp, tc.requestErr, brokers)
 			if tc.wantErr == nil && tc.wantText == "" {
 				require.NoError(t, err)
 				require.Same(t, brokers, tm.previousBrokerSet)
+				require.True(t, tm.ids.unexpectedZero(kadm.TopicID{}))
+				require.Equal(t, tc.resp.Topics[0].ErrorCode == 0, tm.ids.isRetired(prior))
 				return
 			}
 			if tc.wantErr != nil {
@@ -115,6 +126,8 @@ func TestTopicManagerCreateResponse(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantText)
 			}
 			require.Same(t, old, tm.previousBrokerSet)
+			require.False(t, tm.ids.unexpectedZero(kadm.TopicID{}))
+			require.False(t, tm.ids.isRetired(prior))
 		})
 	}
 }

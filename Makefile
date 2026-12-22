@@ -10,7 +10,8 @@ build: unit_tests
 unit_tests: lint
 	$(GO_CMD) test $(GO_TEST_FLAGS) ./...
 
-all_tests: lint
+all_tests: fmt
+	golangci-lint run --build-tags integration
 	$(GO_CMD) test $(GO_TEST_FLAGS) -tags integration ./...
 
 clean:

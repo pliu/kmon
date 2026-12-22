@@ -2,6 +2,7 @@ package clients
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/pliu/kmon/internal/fetchready"
@@ -16,11 +17,19 @@ type KgoClient interface {
 }
 
 func GetFranzGoClient(cfg *config.KafkaConfig, consumeTopics ...string) (*kgo.Client, error) {
-	return kgo.NewClient(clientOptions(cfg, consumeTopics)...)
+	opts, err := clientOptions(cfg, consumeTopics)
+	if err != nil {
+		return nil, err
+	}
+	return kgo.NewClient(opts...)
 }
 
 func GetProbeClient(cfg *config.KafkaConfig, capacity int, budget time.Duration, consumeTopics ...string) (*kgo.Client, error) {
-	opts := append(clientOptions(cfg, consumeTopics),
+	opts, err := clientOptions(cfg, consumeTopics)
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts,
 		kgo.MaxBufferedRecords(capacity),
 		kgo.RecordDeliveryTimeout(budget),
 		kgo.ProduceRequestTimeout(budget),
@@ -28,7 +37,10 @@ func GetProbeClient(cfg *config.KafkaConfig, capacity int, budget time.Duration,
 	return kgo.NewClient(opts...)
 }
 
-func clientOptions(cfg *config.KafkaConfig, consumeTopics []string) []kgo.Opt {
+func clientOptions(cfg *config.KafkaConfig, consumeTopics []string) ([]kgo.Opt, error) {
+	if cfg == nil {
+		return nil, errors.New("missing Kafka configuration")
+	}
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.SeedBrokers...),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
@@ -45,5 +57,5 @@ func clientOptions(cfg *config.KafkaConfig, consumeTopics []string) []kgo.Opt {
 			kgo.DisableFetchSessions(), kgo.KeepRetryableFetchErrors())
 	}
 
-	return opts
+	return opts, nil
 }

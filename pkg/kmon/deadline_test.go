@@ -298,7 +298,7 @@ func testQueuedDeadline(t *testing.T, mirror, pauseNotifications bool) {
 func TestProbeDeadlineCancellation(t *testing.T) {
 	t.Run("parent cancelled before sampler stops", func(t *testing.T) {
 		client := newProbeClient()
-		client.mode = [3]submissionMode{holdCallback, holdCallback, holdCallback}
+		client.holdCallbacks()
 		m := NewMonitorWithClients(client, "source", client, "id", 3, time.Hour, time.Minute, false)
 		clock := useManualClock(m)
 		before := readProduceCounts(t)

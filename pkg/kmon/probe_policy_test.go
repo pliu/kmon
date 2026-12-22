@@ -26,14 +26,15 @@ func TestProbePolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &MockKgoClient{}
 			m := NewMonitorWithClients(client, "source", client, "test", tc.partitions, time.Second, time.Minute, true)
-			requireProbePolicy(t, m.probePolicy, tc.partitions, tc.capacity, tc.limit)
+			require.Equal(t, tc.capacity, defaultProbeCapacity(tc.partitions))
+			requireProbePolicy(t, m.partitionLimit, tc.partitions, tc.capacity, tc.limit)
 		})
 	}
 
 	t.Run("five slots", func(t *testing.T) {
 		client := &MockKgoClient{}
 		m := newMonitorWithClients(client, "source", client, "test", 3, time.Second, time.Minute, false, 5)
-		requireProbePolicy(t, m.probePolicy, 3, 5, 1)
+		requireProbePolicy(t, m.partitionLimit, 3, 5, 1)
 	})
 
 	t.Run("no spare slot", func(t *testing.T) {
@@ -51,13 +52,12 @@ func TestProbePolicy(t *testing.T) {
 	})
 }
 
-func requireProbePolicy(t *testing.T, policy probePolicy, partitions, capacity, limit int) {
+func requireProbePolicy(t *testing.T, got int, partitions, capacity, limit int) {
 	t.Helper()
-	require.Equal(t, capacity, policy.capacity)
-	require.Equal(t, limit, policy.partitionLimit)
+	require.Equal(t, limit, got)
 	if partitions > 0 {
-		require.Positive(t, policy.partitionLimit)
-		require.LessOrEqual(t, partitions*policy.partitionLimit+1, policy.capacity)
+		require.Positive(t, got)
+		require.LessOrEqual(t, partitions*got+1, capacity)
 	}
 }
 
@@ -87,10 +87,10 @@ func TestProbeClients(t *testing.T) {
 	t.Run("normal", func(t *testing.T) {
 		m, err := NewMonitorFromConfig(&cfg, 3)
 		require.NoError(t, err)
-		t.Cleanup(m.producerClient.Close)
+		t.Cleanup(m.closeClients)
 		require.Same(t, m.producerClient, m.consumerClient)
 		require.Nil(t, m.consumerFactory)
-		requireProbePolicy(t, m.probePolicy, 3, 10_000, 64)
+		requireProbePolicy(t, m.partitionLimit, 3, 10_000, 64)
 		requireClientOptions(t, m.producerClient.(*kgo.Client), source, 10_000, 5*time.Second, 5*time.Second, "source")
 	})
 
@@ -99,10 +99,9 @@ func TestProbeClients(t *testing.T) {
 		mirror.ConsumerKafkaConfig = destination
 		m, err := NewMonitorFromConfig(&mirror, 10_000)
 		require.NoError(t, err)
-		t.Cleanup(m.producerClient.Close)
+		t.Cleanup(m.closeClients)
 		require.NotSame(t, m.producerClient, m.consumerClient)
-		t.Cleanup(m.consumerClient.Close)
-		requireProbePolicy(t, m.probePolicy, 10_000, 10_001, 1)
+		requireProbePolicy(t, m.partitionLimit, 10_000, 10_001, 1)
 		requireClientOptions(t, m.producerClient.(*kgo.Client), source, 10_001, 5*time.Second, 5*time.Second)
 		requireClientOptions(t, m.consumerClient.(*kgo.Client), destination, 10_000, 0, 10*time.Second, "destination")
 
@@ -118,19 +117,6 @@ func TestProbeClients(t *testing.T) {
 		require.Equal(t, false, next.(*kgo.Client).OptValue(kgo.AllowAutoTopicCreation))
 	})
 
-	t.Run("invalid seeds", func(t *testing.T) {
-		invalid := cfg
-		invalid.ProducerKafkaConfig = &config.KafkaConfig{}
-		m, err := NewMonitorFromConfig(&invalid, 3)
-		require.Error(t, err)
-		require.Nil(t, m)
-
-		invalid = cfg
-		invalid.ConsumerKafkaConfig = &config.KafkaConfig{}
-		m, err = NewMonitorFromConfig(&invalid, 3)
-		require.Error(t, err)
-		require.Nil(t, m)
-	})
 }
 
 func requireClientOptions(t *testing.T, client *kgo.Client, cfg *config.KafkaConfig, capacity int, delivery, request time.Duration, topics ...string) {

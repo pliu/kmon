@@ -7,21 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benbjohnson/clock"
 	"github.com/pliu/kmon/internal/stats"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const outageInterval = 10 * time.Millisecond
-
-// Stats only reads Now. Age its windows on the same timeline as the probes.
-type outageStatsClock struct {
-	clock.Clock
-	manual *manualClock
-}
-
-func (c outageStatsClock) Now() time.Time { return c.manual.read() }
 
 type outageRun struct {
 	ctx        context.Context
@@ -38,16 +29,16 @@ func startOutage(t *testing.T, capacity, limit int) *outageRun {
 	const window = 5 * time.Minute
 	client := newOutageClient(capacity)
 	m := newMonitorWithClients(client, "source", client, "outage-id", 3, outageInterval, window, false, capacity)
-	require.Equal(t, probePolicy{capacity: capacity, partitionLimit: limit}, m.probePolicy)
+	require.Equal(t, limit, m.partitionLimit)
 	require.Equal(t, 5*time.Second, probeDeliveryBudget)
 	manual := useManualClock(m)
-	clk := outageStatsClock{Clock: clock.New(), manual: manual}
 	for _, family := range []map[int]*stats.Stats{m.producerAckStats, m.p2bStats, m.b2cStats, m.e2eStats} {
 		for p := range family {
-			family[p] = stats.NewStatsWithClock(window, clk)
+			family[p] = stats.NewStatsWithClock(window, manual)
 		}
 	}
 
+	client.holdCallbacks()
 	ctx := client.startTestConsumer(t, m)
 	return &outageRun{ctx: ctx, monitor: m, client: client, clock: manual}
 }
@@ -66,7 +57,7 @@ func (r *outageRun) reservations() [3]int {
 func (r *outageRun) round(t *testing.T, stalled bool) {
 	t.Helper()
 	sent := r.clock.read()
-	limit := r.monitor.probePolicy.partitionLimit
+	limit := r.monitor.partitionLimit
 	wantMiddle, rejected := 1, 0
 	if stalled {
 		wantMiddle = min(len(r.held)+1, limit)
@@ -163,12 +154,10 @@ func (r *outageRun) snapshot(t *testing.T) outageSnapshot {
 func (r *outageRun) checkProgress(t *testing.T, before outageSnapshot, successes [3]int, failures int) outageSnapshot {
 	t.Helper()
 	after := r.snapshot(t)
-	require.Equal(t, before.counts.failure, after.counts.failure)
+	before.counts.produce.checkDeltas(t, after.counts.produce, successes, [3]int{0, failures, 0})
+	before.counts.checkConsumeDeltas(t, after.counts, successes, [3]int{})
 	for p, n := range successes {
 		require.Equal(t, n, after.acknowledged[p]-before.acknowledged[p], "callbacks on %d", p)
-		require.Equal(t, n, after.counts.produce.success[p]-before.counts.produce.success[p], "produce count on %d", p)
-		require.Equal(t, n, after.counts.consume[p]-before.counts.consume[p], "consume count on %d", p)
-		require.Equal(t, [3]int{0, failures, 0}[p], after.counts.produce.failure[p]-before.counts.produce.failure[p], "failures on %d", p)
 		for i, count := range after.samples[p] {
 			require.Equal(t, n, count-before.samples[p][i], "samples on %d, family %d", p, i)
 		}
@@ -178,7 +167,7 @@ func (r *outageRun) checkProgress(t *testing.T, before outageSnapshot, successes
 
 func (r *outageRun) checkStall(t *testing.T, rounds int) {
 	t.Helper()
-	limit := r.monitor.probePolicy.partitionLimit
+	limit := r.monitor.partitionLimit
 	require.Len(t, r.held, limit)
 	require.Equal(t, [3]int{0, limit, 0}, r.reservations())
 	require.Equal(t, [3]int{1, limit, 1}, r.peak)

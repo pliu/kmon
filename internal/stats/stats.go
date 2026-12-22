@@ -1,10 +1,12 @@
 // Copied from github.com/pliu/go-utils/stats v1.1.0.
-// Modified for kmon to import the local ring and sorted_list packages.
+// kmon uses local collections, exact sums and averages, and floor ranks
+// with validated percentiles. The unused window merge API is omitted.
 
 package stats
 
 import (
-	"slices"
+	"math"
+	"math/big"
 	"sync"
 	"time"
 
@@ -12,6 +14,10 @@ import (
 	"github.com/pliu/kmon/internal/ring"
 	"github.com/pliu/kmon/internal/sorted_list"
 )
+
+type timeSource interface {
+	Now() time.Time
+}
 
 // Stats tracks numeric values in a sliding window and can produce summaries.
 //
@@ -23,15 +29,15 @@ type Stats struct {
 	values     *sorted_list.SortedList
 	window     ring.Ring[measurement]
 	windowSize time.Duration
-	clock      clock.Clock
-	sum        int64
+	clock      timeSource
+	sum        big.Int // Exact even when several int64 samples exceed the range in aggregate.
 }
 
 func NewStats(windowSize time.Duration) *Stats {
 	return NewStatsWithClock(windowSize, clock.New())
 }
 
-func NewStatsWithClock(windowSize time.Duration, clk clock.Clock) *Stats {
+func NewStatsWithClock(windowSize time.Duration, clk timeSource) *Stats {
 	return &Stats{
 		values:     sorted_list.NewSortedList(),
 		windowSize: windowSize,
@@ -51,7 +57,7 @@ func (s *Stats) Add(value int64) {
 	now := s.clock.Now()
 	s.values.Insert(value)
 	s.window.Push(measurement{timestamp: now, value: value})
-	s.sum += value
+	s.sum.Add(&s.sum, big.NewInt(value))
 	s.cleanup(now)
 }
 
@@ -64,7 +70,8 @@ func (s *Stats) Average() (float64, bool) {
 	if count == 0 {
 		return 0, false
 	}
-	return float64(s.sum) / float64(count), true
+	mean, _ := new(big.Rat).SetFrac(&s.sum, big.NewInt(int64(count))).Float64()
+	return mean, true
 }
 
 func (s *Stats) Percentile(percentiles []float64) ([]int64, bool) {
@@ -75,7 +82,7 @@ func (s *Stats) Percentile(percentiles []float64) ([]int64, bool) {
 		return nil, false
 	}
 	for _, p := range percentiles {
-		if p < 0 || p > 100 {
+		if math.IsNaN(p) || p < 0 || p > 100 {
 			return nil, false
 		}
 	}
@@ -87,7 +94,7 @@ func (s *Stats) Percentile(percentiles []float64) ([]int64, bool) {
 
 	results := make([]int64, 0, len(percentiles))
 	for _, p := range percentiles {
-		index := int(float64(count-1) * (p / 100.0))
+		index := percentileRank(count-1, p)
 		key, ok := s.values.GetByIndex(index)
 		if !ok {
 			return nil, false
@@ -95,6 +102,17 @@ func (s *Stats) Percentile(percentiles []float64) ([]int64, bool) {
 		results = append(results, key)
 	}
 	return results, true
+}
+
+// Floor last*p/100 without rounding across an integer boundary.
+func percentileRank(last int, p float64) int {
+	if n := int(p); p == float64(n) {
+		// Keep p50 and p99 allocation-free and avoid overflowing last*n.
+		return last/100*n + (last%100)*n/100
+	}
+	rank := new(big.Rat).SetFloat64(p)
+	rank.Mul(rank, big.NewRat(int64(last), 100))
+	return int(new(big.Int).Quo(rank.Num(), rank.Denom()).Int64())
 }
 
 func (s *Stats) Len() int {
@@ -115,67 +133,6 @@ func (s *Stats) Values() []int64 {
 	return s.values.Keys()
 }
 
-func (s *Stats) Merge(other *Stats) {
-	if other == nil {
-		return
-	}
-	if s == other {
-		return
-	}
-
-	// Grab other's state by copying its sorted list.
-	other.mu.Lock()
-	otherLen := other.values.Len()
-	if otherLen == 0 {
-		other.mu.Unlock()
-		return
-	}
-	tmpValues := sorted_list.NewSortedList()
-	tmpValues.Merge(other.values)
-	otherSum := other.sum
-	measurements := slices.Collect(other.window.All())
-	other.mu.Unlock()
-
-	s.mu.Lock()
-	s.values.Merge(tmpValues)
-	s.sum += otherSum
-	s.mergeMeasurements(measurements)
-	s.cleanup(s.clock.Now())
-	s.mu.Unlock()
-}
-
-// mergeMeasurements splices ms into the window, keeping it ordered by
-// timestamp. Both inputs are already sorted, so this is a single linear
-// merge; unlike Add it is not allocation-free, but merging is a rare
-// bulk operation rather than the hot path.
-func (s *Stats) mergeMeasurements(ms []measurement) {
-	if len(ms) == 0 {
-		return
-	}
-	if s.window.Len() == 0 {
-		for _, m := range ms {
-			s.window.Push(m)
-		}
-		return
-	}
-
-	merged := make([]measurement, 0, s.window.Len()+len(ms))
-	i := 0
-	for existing := range s.window.All() {
-		for i < len(ms) && ms[i].timestamp.Before(existing.timestamp) {
-			merged = append(merged, ms[i])
-			i++
-		}
-		merged = append(merged, existing)
-	}
-	merged = append(merged, ms[i:]...)
-
-	s.window.Reset()
-	for _, m := range merged {
-		s.window.Push(m)
-	}
-}
-
 // cleanup removes measurements that are older than the window size.
 func (s *Stats) cleanup(now time.Time) {
 	for {
@@ -186,7 +143,7 @@ func (s *Stats) cleanup(now time.Time) {
 			return
 		}
 		s.values.Delete(m.value)
-		s.sum -= m.value
+		s.sum.Sub(&s.sum, big.NewInt(m.value))
 		s.window.Pop()
 	}
 }

@@ -105,7 +105,7 @@ func launchRecoveryService(t *testing.T, topic *fixtureTopic, cfg *config.KMonCo
 	k, err := NewKMonFromConfig(cfg, topic.f.work)
 	require.NoError(t, err)
 	if k.topicManager.reconciliationInterval != time.Hour {
-		k.topicManager.admClient.Close()
+		k.topicManager.admin.Close()
 	}
 	require.Equal(t, time.Hour, k.topicManager.reconciliationInterval)
 	topic.owned = true
@@ -149,32 +149,16 @@ func (p *integrationPhase) writeMarker() (*kgo.Record, error) {
 		Key: []byte("marker-" + uuid.NewString()), Value: []byte(uuid.NewString()),
 	}
 
-	// Wait for exactly one delivery. A request already in flight can outlive
-	// its context, so bound the wait for its callback by the mutation phase.
-	delivery := make(chan kgo.ProduceResult, 1)
-	producer.Produce(p.ctx, record, func(r *kgo.Record, err error) {
-		delivery <- kgo.ProduceResult{Record: r, Err: err}
-	})
-	select {
-	case <-p.ctx.Done():
-		return nil, p.failure(want, p.ctx.Err())
-	case <-p.topic.f.returned:
-		return nil, p.failure(want, p.active())
-	case result := <-delivery:
-		if result.Err != nil {
-			p.lastErr = result.Err
-			return nil, p.failure(want, result.Err)
-		}
-		r := result.Record
-		if r.Topic != p.topic.name || r.Partition != 0 || r.Offset < 0 {
-			return nil, p.failure(want, fmt.Errorf("unexpected acknowledgement: %+v", r))
-		}
-		if err := p.active(); err != nil {
-			return nil, p.failure(want, err)
-		}
-		p.topic.f.logf("%s marker acknowledged at partition=%d offset=%d after %s on %s", r.Topic, r.Partition, r.Offset, time.Since(p.started), p.observed)
-		return r, nil
+	ack, err := deliverOne(p.ctx, producer, record, p.topic.f.returned)
+	if activeErr := p.active(); activeErr != nil {
+		return nil, p.failure(want, activeErr)
 	}
+	if err != nil {
+		p.lastErr = err
+		return nil, p.failure(want, err)
+	}
+	p.topic.f.logf("%s marker acknowledged at partition=%d offset=%d after %s on %s", ack.Topic, ack.Partition, ack.Offset, time.Since(p.started), p.observed)
+	return ack, nil
 }
 
 func (p *integrationPhase) readMarker(marker *kgo.Record) error {
@@ -373,21 +357,31 @@ func deliverMirrorCopy(parent context.Context, client clients.KgoClient, dest st
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	record := &kgo.Record{Topic: dest, Partition: 2, Key: source.Key, Value: source.Value}
+	_, err := deliverOne(ctx, client, record, nil)
+	return err
+}
+
+// Capture the destination before Produce takes ownership of the record.
+// A callback can arrive after the phase or its owner has finished.
+func deliverOne(ctx context.Context, client clients.KgoClient, record *kgo.Record, ownerDone <-chan struct{}) (*kgo.Record, error) {
+	topic, partition := record.Topic, record.Partition
 	done := make(chan kgo.ProduceResult, 1)
 	client.Produce(ctx, record, func(r *kgo.Record, err error) {
 		done <- kgo.ProduceResult{Record: r, Err: err}
 	})
 	select {
 	case <-ctx.Done():
-		return fmt.Errorf("unconfirmed delivery: %w", ctx.Err())
+		return nil, fmt.Errorf("unconfirmed delivery: %w", ctx.Err())
+	case <-ownerDone:
+		return nil, errors.New("owner returned before delivery")
 	case result := <-done:
 		if result.Err != nil {
-			return result.Err
+			return nil, result.Err
 		}
 		ack := result.Record
-		if ack == nil || ack.Topic != dest || ack.Partition != 2 || ack.Offset < 0 {
-			return fmt.Errorf("unexpected destination acknowledgement: %+v", ack)
+		if ack == nil || ack.Topic != topic || ack.Partition != partition || ack.Offset < 0 {
+			return nil, fmt.Errorf("unexpected destination acknowledgement: %+v", ack)
 		}
-		return ctx.Err()
+		return ack, ctx.Err()
 	}
 }

@@ -43,24 +43,25 @@ func testServiceFetchRecovery(t *testing.T) {
 	require.Equal(t, time.Hour, tm.reconciliationInterval)
 	require.Equal(t, 1, cap(tm.wake))
 
-	s := newTopicScript()
+	s := scriptTopicManager(tm)
 	s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 2})
 	s.see(namedRead(kadm.TopicDetail{Topic: identityTopic, Err: kerr.UnknownTopicOrPartition}), 5)
 	s.see(namedRead(visibleTopic(kadm.TopicID{1}, 3)), 5)
 	s.see(namedRead(visibleTopic(kadm.TopicID{2}, 3)), 5)
-	tm.writes, tm.listBrokers, tm.metadataDelay = s, s.tm.listBrokers, s.tm.metadataDelay
 	firstRead := make(chan int, 1)
+	blocked := false
 	release := make(chan struct{})
-	tm.listTopics = func(ctx context.Context, names ...string) (kadm.TopicDetails, error) {
-		if len(names) > 0 && len(s.reads) == 5 {
-			firstRead <- k.currentMonitor().e2eStats[0].Len()
+	s.read = func(ctx context.Context, names ...string) (kadm.TopicDetails, error) {
+		if m := k.currentMonitor(); len(names) > 0 && m != nil && !blocked {
+			blocked = true
+			firstRead <- m.e2eStats[0].Len()
 			select {
 			case <-release:
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		}
-		return s.listTopics(ctx, names...)
+		return s.defaultTopics(ctx, names...)
 	}
 
 	var clients []*probeClient
@@ -125,7 +126,7 @@ func testServiceFetchRecovery(t *testing.T) {
 	require.Empty(t, s.reads)
 	require.Len(t, s.requests, 1) // Only initial provisioning.
 	require.Equal(t, kadm.TopicID{2}, tm.applied.id)
-	require.ErrorIs(t, tm.client.Context().Err(), context.Canceled)
+	require.Equal(t, 1, s.closes)
 	require.True(t, tm.reconcileMu.TryLock())
 	tm.reconcileMu.Unlock()
 	runPromptly(t, m.wakeManager) // A late signal is safe even after shutdown.
@@ -134,18 +135,17 @@ func testServiceFetchRecovery(t *testing.T) {
 func testIncidentRetries(t *testing.T) {
 	s := newTopicScript()
 	tm := s.tm
-	tm.wake = make(chan struct{}, 1)
 	timers := controlRetries(tm)
 	ticks := make(chan time.Time, 1)
 	k := &KMon{topicManager: tm}
 	var inspected chan struct{} // Protected by reconcileMu.
-	tm.activeIncident = func() incidentPair {
-		pair := k.activeIncident()
+	tm.activeIncident = func() *staleIncident {
+		incident := k.activeIncident()
 		if inspected != nil {
 			close(inspected)
 			inspected = nil
 		}
-		return pair
+		return incident
 	}
 	a := namedRead(visibleTopic(kadm.TopicID{1}, 2))
 	b := namedRead(visibleTopic(kadm.TopicID{2}, 2))
@@ -175,16 +175,7 @@ func testIncidentRetries(t *testing.T) {
 		}
 		installed <- m
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	t.Cleanup(func() {
-		cancel()
-		await(t, done)
-	})
-	go func() {
-		defer close(done)
-		tm.run(ctx, ticks)
-	}()
+	stop := s.start(t, ticks)
 	first := await(t, installed)
 	first.incident.Store(&staleIncident{instanceUUID: first.instanceUUID, topic: "never an admin target"})
 	first.wakeManager()
@@ -285,8 +276,7 @@ func testIncidentRetries(t *testing.T) {
 	tm.reconcileMu.Unlock()
 	require.NoError(t, err, "cleared incident must not trigger a retry read")
 	requireIgnoredWake(first)
-	cancel()
-	await(t, done)
+	stop()
 	require.True(t, tm.reconcileMu.TryLock())
 	tm.reconcileMu.Unlock()
 	require.Same(t, second, k.currentMonitor())
@@ -301,7 +291,6 @@ func testIncidentRetries(t *testing.T) {
 func testIncidentFailureDelay(t *testing.T) {
 	s := newTopicScript()
 	tm := s.tm
-	tm.wake = make(chan struct{}, 1)
 	timers := controlRetries(tm)
 	a := namedRead(visibleTopic(kadm.TopicID{1}, 2))
 	s.see(namedRead(kadm.TopicDetail{Topic: identityTopic, Err: kerr.UnknownTopicOrPartition}), 5)
@@ -326,16 +315,7 @@ func testIncidentFailureDelay(t *testing.T) {
 		}
 		return ctx.Err()
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	t.Cleanup(func() {
-		cancel()
-		await(t, done)
-	})
-	go func() {
-		defer close(done)
-		tm.run(ctx, nil)
-	}()
+	stop := s.start(t, nil)
 	require.Equal(t, 5*time.Second, await(t, waiting))
 	runPromptly(t, func() {
 		tm.signalIncident()
@@ -348,8 +328,7 @@ func testIncidentFailureDelay(t *testing.T) {
 	close(release)
 	timer := await(t, timers)
 	require.Equal(t, time.Second, timer.delay)
-	cancel()
-	await(t, done)
+	stop()
 	await(t, timer.stopped)
 	require.Empty(t, s.reads)
 	require.NoError(t, s.unexpectedRead)

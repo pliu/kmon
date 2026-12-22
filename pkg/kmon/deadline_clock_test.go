@@ -45,6 +45,8 @@ func useManualClock(m *Monitor) *manualClock {
 	return c
 }
 
+func (c *manualClock) Now() time.Time { return c.read() }
+
 func (c *manualClock) read() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()

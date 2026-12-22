@@ -47,7 +47,7 @@ func (m *Monitor) startPublishing(parent context.Context) func() {
 	if parent.Err() == nil {
 		m.publishers = make([]partitionPublisher, m.partitions)
 		for p := range m.publishers {
-			queue := make(chan *probeAttempt, m.probePolicy.partitionLimit)
+			queue := make(chan *probeAttempt, m.partitionLimit)
 			m.publishers[p] = partitionPublisher{queue: queue, pending: make(map[*probeAttempt]struct{})}
 			m.work.Add(1)
 			go m.publishLoop(ctx, queue)
@@ -67,10 +67,7 @@ func (m *Monitor) startPublishing(parent context.Context) func() {
 		cancel()
 		m.work.Wait()
 
-		m.producerClient.Close()
-		if m.consumerClient != nil && m.consumerClient != m.producerClient {
-			m.consumerClient.Close()
-		}
+		m.closeClients()
 
 		m.mu.Lock()
 		m.publishers = nil
@@ -104,7 +101,7 @@ func (m *Monitor) publishProbe(ctx context.Context, partition int) {
 	}
 
 	pub := &m.publishers[partition]
-	if len(pub.pending) >= m.probePolicy.partitionLimit {
+	if len(pub.pending) >= m.partitionLimit {
 		m.recordProduceFailure(partition)
 		return
 	}
@@ -156,7 +153,7 @@ func (m *Monitor) submitProbe(attempt *probeAttempt) {
 		m.mu.Unlock()
 		return
 	}
-	m.measurements[m.measurementPartition(attempt.target)].register(attempt, now)
+	m.measurements[m.measurementPartition(attempt.target)].register(attempt, now, m.warmingUp)
 	m.mu.Unlock()
 
 	record.Value = strconv.AppendInt(nil, attempt.timestamp, 10)
@@ -189,11 +186,7 @@ func (m *Monitor) completeProbe(attempt *probeAttempt, err error) {
 	}
 	// Only a submitted probe reaches this callback. Until then an expired
 	// probe stays in the active lookup along with its physical reservation.
-	state := &m.measurements[m.measurementPartition(attempt.target)]
-	delete(state.active, attempt.timestamp)
-	if attempt.outcome == probeFailed {
-		state.failed.add(attempt.timestamp)
-	}
+	m.measurements[m.measurementPartition(attempt.target)].unregister(attempt)
 	m.releaseLocked(attempt)
 }
 
@@ -226,24 +219,7 @@ func (m *Monitor) finishProbeLocked(attempt *probeAttempt, outcome probeOutcome,
 	case probeFailed:
 		m.recordProduceFailure(attempt.target)
 	case probeSucceeded:
-		p := m.measurementPartition(attempt.target)
-		m.producerAckStats[p].Add(now.Sub(attempt.sentAt).Milliseconds())
-		ProduceMessageCount.WithLabelValues(m.partitionLabel(p)).Inc()
-		if attempt.held != nil {
-			m.recordObservation(p, attempt.timestamp, *attempt.held)
-		}
+		m.recordProduceSuccess(attempt, now)
 	}
 	attempt.held = nil
-}
-
-func (m *Monitor) recordProduceFailure(target int) {
-	p := m.measurementPartition(target)
-	ProduceMessageFailureCount.WithLabelValues(m.partitionLabel(p)).Inc()
-}
-
-func (m *Monitor) measurementPartition(target int) int {
-	if m.isMirror {
-		return 0
-	}
-	return target
 }

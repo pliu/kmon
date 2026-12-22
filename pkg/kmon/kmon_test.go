@@ -26,13 +26,12 @@ func TestKMonLifecycle(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Exercise real Start and teardown without sending probes.
-	k := &KMon{
-		rootCtx: ctx,
-		cfg: &config.KMonConfig{
-			ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:19092"}},
-			ProducerMonitoringTopic: "lifecycle",
-		},
-	}
+	k, err := NewKMonFromConfig(&config.KMonConfig{
+		ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:19092"}},
+		ProducerMonitoringTopic: "lifecycle",
+	}, ctx)
+	require.NoError(t, err)
+	t.Cleanup(k.topicManager.admin.Close)
 
 	require.Nil(t, k.currentMonitor())
 	observed := make(chan *Monitor, 1) // Each transition is received before the next.
@@ -97,7 +96,7 @@ func testIncidentShutdown(t *testing.T) {
 			}, ctx)
 			require.NoError(t, err)
 			tm := k.topicManager
-			s := newTopicScript()
+			s := scriptTopicManager(tm)
 			s.see(namedRead(kadm.TopicDetail{Topic: identityTopic, Err: kerr.UnknownTopicOrPartition}), 5)
 			s.see(namedRead(visibleTopic(kadm.TopicID{1}, 2)), 5)
 			if phase == "retry" {
@@ -105,7 +104,6 @@ func testIncidentShutdown(t *testing.T) {
 			} else {
 				s.see(namedRead(visibleTopic(kadm.TopicID{2}, 2)), 5)
 			}
-			tm.writes, tm.listBrokers, tm.listTopics, tm.metadataDelay = s, s.tm.listBrokers, s.listTopics, s.tm.metadataDelay
 			timers := controlRetries(tm)
 			first := make(chan *Monitor, 1)
 			paused := make(chan struct{})
@@ -166,7 +164,7 @@ func testIncidentShutdown(t *testing.T) {
 			}
 			await(t, done)
 			runPromptly(t, k.monitorWG.Wait)
-			require.ErrorIs(t, tm.client.Context().Err(), context.Canceled)
+			require.Equal(t, 1, s.closes)
 			require.True(t, tm.reconcileMu.TryLock())
 			tm.reconcileMu.Unlock()
 			require.NoError(t, s.unexpectedRead)

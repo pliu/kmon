@@ -71,9 +71,7 @@ func (c *outageClient) acquire(ctx context.Context, p int32) bool {
 func (c *outageClient) Produce(ctx context.Context, r *kgo.Record, callback func(*kgo.Record, error)) {
 	p := r.Partition
 	if !c.acquire(ctx, p) {
-		c.callbackMu.Lock()
-		defer c.callbackMu.Unlock()
-		callback(r, ctx.Err())
+		c.invokeCallback(callback, r, ctx.Err())
 		return
 	}
 

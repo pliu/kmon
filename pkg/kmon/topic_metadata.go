@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/pliu/kmon/internal/set"
@@ -24,7 +25,7 @@ func (tm *TopicManager) observeTopic(ctx context.Context) (topicObservation, err
 	if err := ctx.Err(); err != nil {
 		return topicObservation{}, err
 	}
-	topics, err := tm.listTopics(ctx, tm.topicName)
+	topics, err := tm.admin.ListTopics(ctx, tm.topicName)
 	if err := ctx.Err(); err != nil {
 		return topicObservation{}, err
 	}
@@ -37,6 +38,11 @@ func (tm *TopicManager) observeTopic(ctx context.Context) (topicObservation, err
 	}
 	if errors.Is(td.Err, kerr.UnknownTopicOrPartition) && len(td.Partitions) == 0 && td.ID == (kadm.TopicID{}) {
 		return topicObservation{}, nil
+	}
+	// The exact entry can establish ID support even if a partition error
+	// makes this layout unusable. Never fall back to a name delete afterward.
+	if td.Err == nil {
+		tm.ids.noteSupport(td.ID)
 	}
 	if err := validateTopic(tm.topicName, td); err != nil {
 		return topicObservation{}, err
@@ -81,34 +87,57 @@ func validateTopic(name string, td kadm.TopicDetail) error {
 	return nil
 }
 
+type brokerDiscovery struct {
+	ids              *set.Set[int32]
+	incomplete       bool
+	presenceConflict bool
+	offline          bool
+}
+
+// Topic and partition errors need not hide replica assignments. Collect
+// usable IDs even if some assignments are missing or malformed.
+func (d *brokerDiscovery) addReplicas(name string, td kadm.TopicDetail) {
+	if len(td.Partitions) == 0 || td.Topic != name {
+		d.incomplete = true
+	}
+	for i, p := range td.Partitions {
+		if i < 0 || int(i) >= len(td.Partitions) || p.Partition != i || p.Topic != name || len(p.Replicas) == 0 {
+			d.incomplete = true
+		}
+		for j, id := range p.Replicas {
+			if id < 0 || slices.Contains(p.Replicas[:j], id) {
+				d.incomplete = true
+				continue
+			}
+			d.ids.Add(id)
+		}
+	}
+}
+
 // Live brokers alone can understate the layout while a replica is unavailable.
-func (tm *TopicManager) getAllBrokers(ctx context.Context, observed topicObservation) (*set.Set[int32], error) {
+func (tm *TopicManager) getAllBrokers(ctx context.Context, observed topicObservation) (*brokerDiscovery, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// A failed pass must never enable a fallback to name deletion.
-	if observed.id != (kadm.TopicID{}) {
-		tm.seenTopicID = true
-	}
-	brokers, err := tm.listBrokers(ctx)
+	brokers, err := tm.admin.ListBrokers(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list brokers: %w", err)
 	}
 	if len(brokers) == 0 {
 		return nil, errors.New("no brokers returned")
 	}
-	ids := set.NewSet[int32]()
+	discovery := &brokerDiscovery{ids: set.NewSet[int32]()}
 	for _, b := range brokers {
-		if b.NodeID < 0 || ids.Contains(b.NodeID) {
+		if b.NodeID < 0 || discovery.ids.Contains(b.NodeID) {
 			return nil, fmt.Errorf("invalid or duplicate broker ID %d", b.NodeID)
 		}
-		ids.Add(b.NodeID)
+		discovery.ids.Add(b.NodeID)
 	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	topics, err := tm.listTopics(ctx)
+	topics, err := tm.admin.ListTopics(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list topics for broker discovery: %w", err)
 	}
@@ -116,58 +145,56 @@ func (tm *TopicManager) getAllBrokers(ctx context.Context, observed topicObserva
 		return nil, errors.New("missing topic list for broker discovery")
 	}
 	for name, td := range topics {
-		if err := validateTopic(name, td); err != nil {
-			return nil, fmt.Errorf("discover brokers: %w", err)
-		}
-		if td.ID != (kadm.TopicID{}) {
-			tm.seenTopicID = true
-		}
-		for _, p := range td.Partitions {
-			for _, id := range p.Replicas {
-				ids.Add(id)
+		tm.ids.noteSupport(td.ID)
+		if name == tm.topicName {
+			if err := validateTopic(name, td); err != nil {
+				return nil, fmt.Errorf("discover brokers: %w", err)
 			}
+			tm.ids.rememberCandidate(td.ID)
+			for _, partition := range td.Partitions {
+				for _, id := range partition.Replicas {
+					discovery.ids.Add(id)
+				}
+				if len(partition.OfflineReplicas) > 0 {
+					discovery.offline = true
+				}
+			}
+			// ID fencing cannot protect against an in-place expansion.
+			if observed.present && (td.ID != observed.id || len(td.Partitions) != observed.partitions) {
+				return nil, fmt.Errorf("conflicting metadata for %q: named ID %s count %d, listed ID %s count %d",
+					name, observed.id, observed.partitions, td.ID, len(td.Partitions))
+			}
+			continue
 		}
+		discovery.addReplicas(name, td)
 	}
-	if observed.present && observed.id == (kadm.TopicID{}) && tm.seenTopicID {
+	// Removing the managed log could erase the last reference to a
+	// replica whose broker is missing from the live broker list.
+	if discovery.ids.Len() > len(brokers) {
+		discovery.offline = true
+	}
+	if observed.present && tm.ids.unexpectedZero(observed.id) {
 		return nil, fmt.Errorf("missing ID for %q on a cluster reporting topic IDs", tm.topicName)
 	}
 	// A newly created topic may only be visible to one of the two brokers.
-	// Don't use conflicting listings to shrink either layout or the applied set.
 	listed := len(topics[tm.topicName].Partitions)
-	if listed != observed.partitions {
+	if (listed > 0) != observed.present {
+		discovery.presenceConflict = true
+		discovery.incomplete = true
+	}
+	if discovery.incomplete {
 		largest := max(listed, observed.partitions)
 		if tm.previousBrokerSet != nil {
 			largest = max(largest, tm.previousBrokerSet.Len())
 		}
-		if ids.Len() < largest {
-			return nil, fmt.Errorf("cannot downsize %q to %d brokers with conflicting partition counts %d and %d", tm.topicName, ids.Len(), observed.partitions, listed)
+		if tm.pending != nil {
+			largest = max(largest, tm.pending.brokers.Len())
+		}
+		if discovery.ids.Len() < largest {
+			return nil, fmt.Errorf("cannot downsize %q to %d brokers with incomplete replica metadata", tm.topicName, discovery.ids.Len())
 		}
 	}
-	return ids, nil
-}
-
-func (tm *TopicManager) waitUntilTopicExists(ctx context.Context) error {
-	return tm.waitForTopicState(ctx, true)
-}
-
-func (tm *TopicManager) waitUntilTopicNoLongerExists(ctx context.Context) error {
-	return tm.waitForTopicState(ctx, false)
-}
-
-func (tm *TopicManager) waitForTopicState(ctx context.Context, wantExists bool) error {
-	candidate, err := tm.nextTopicObservation(ctx, false)
-	for err == nil {
-		if candidate.present != wantExists {
-			candidate, err = tm.nextTopicObservation(ctx, true)
-			continue
-		}
-		initial := candidate
-		candidate, err = tm.confirmTopicState(ctx, initial)
-		if err == nil && candidate == initial {
-			return nil
-		}
-	}
-	return fmt.Errorf("wait for topic %q (present=%t): %w", tm.topicName, wantExists, err)
+	return discovery, nil
 }
 
 // Count the caller's observation as the first sighting. Return a changed
@@ -186,9 +213,6 @@ func (tm *TopicManager) confirmTopicState(ctx context.Context, initial topicObse
 // attempts after the first, including retries that contribute no sighting.
 func (tm *TopicManager) nextTopicObservation(ctx context.Context, delay bool) (topicObservation, error) {
 	for {
-		if err := ctx.Err(); err != nil {
-			return topicObservation{}, err
-		}
 		if delay {
 			if err := tm.metadataDelay(ctx, 200*time.Millisecond); err != nil {
 				return topicObservation{}, err

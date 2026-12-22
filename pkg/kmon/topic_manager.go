@@ -13,63 +13,89 @@ import (
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
-	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
+
+type topicAdmin interface {
+	kmsg.Requestor
+	ListTopics(context.Context, ...string) (kadm.TopicDetails, error)
+	ListBrokers(context.Context) (kadm.BrokerDetails, error)
+	DeleteTopic(context.Context, string) (kadm.DeleteTopicResponse, error)
+	Close()
+}
+
+// Both request paths use the same connection, closed by kadm.
+type kafkaTopicAdmin struct {
+	*kadm.Client
+	kmsg.Requestor
+}
+
+type pendingRepair struct {
+	brokers   *set.Set[int32]
+	removalID *kadm.TopicID // A pending legacy name deletion has a non-nil zero ID.
+}
 
 // TODO: Figure out how topic manager manages topics across clusters for cross-cluster measurement
 type TopicManager struct {
 	reconcileMu             sync.Mutex
-	client                  *kgo.Client
-	admClient               *kadm.Client
-	writes                  kmsg.Requestor
-	deleteByName            func(context.Context, string) (kadm.DeleteTopicResponse, error)
-	listTopics              func(context.Context, ...string) (kadm.TopicDetails, error)
-	listBrokers             func(context.Context) (kadm.BrokerDetails, error)
+	admin                   topicAdmin
 	metadataDelay           func(context.Context, time.Duration) error
 	topicName               string
 	reconciliationInterval  time.Duration
 	previousBrokerSet       *set.Set[int32]
 	changeDetectedCallback  func()
 	doneReconcilingCallback func(int)
-	activeIncident          func() incidentPair
+	activeIncident          func() *staleIncident
 	wake                    chan struct{}
 	newRetryTimer           func(time.Duration) (<-chan time.Time, func())
 	failureDelay            func(context.Context, time.Duration) error
 
+	ids topicIDs
+
 	// Only the serialized pass owns these fields. An accepted create can
 	// advance previousBrokerSet before the new monitor is installed.
-	applied         topicObservation
-	appliedBrokers  *set.Set[int32]
-	seenTopicID     bool
-	reconciling     bool
-	intendedBrokers *set.Set[int32]
-	removalID       kadm.TopicID
+	applied        topicObservation
+	appliedBrokers *set.Set[int32]
+	pending        *pendingRepair
 }
 
 func NewTopicManagerFromConfig(cfg *config.KMonConfig) (*TopicManager, error) {
-	client, err := clients.GetFranzGoClient(cfg.ProducerKafkaConfig)
+	interval, err := checkedDuration("topicReconciliationFrequencyMin", cfg.GetTopicReconciliationFrequencyMin(), time.Minute)
 	if err != nil {
 		return nil, err
 	}
+	if err := validateProducerConfig(cfg.ProducerKafkaConfig); err != nil {
+		return nil, err
+	}
+	client, err := clients.GetFranzGoClient(cfg.ProducerKafkaConfig)
+	if err != nil {
+		return nil, fmt.Errorf("producerKafkaConfig: %w", err)
+	}
 
-	admin := kadm.NewClient(client)
+	admin := kafkaTopicAdmin{Client: kadm.NewClient(client), Requestor: client}
+	return newTopicManager(admin, cfg.ProducerMonitoringTopic, interval), nil
+}
+
+func newTopicManager(admin topicAdmin, name string, interval time.Duration) *TopicManager {
 	return &TopicManager{
-		client:                 client,
-		admClient:              admin,
-		writes:                 client,
-		deleteByName:           admin.DeleteTopic,
-		listTopics:             admin.ListTopics,
-		listBrokers:            admin.ListBrokers,
+		admin:                  admin,
+		topicName:              name,
+		reconciliationInterval: interval,
 		metadataDelay:          waitForDelay,
+		failureDelay:           waitForDelay,
 		wake:                   make(chan struct{}, 1),
-		topicName:              cfg.ProducerMonitoringTopic,
-		reconciliationInterval: time.Duration(cfg.GetTopicReconciliationFrequencyMin()) * time.Minute,
-	}, nil
+		newRetryTimer: func(delay time.Duration) (<-chan time.Time, func()) {
+			timer := time.NewTimer(delay)
+			return timer.C, func() { timer.Stop() }
+		},
+		changeDetectedCallback:  func() {},
+		doneReconcilingCallback: func(int) {},
+		activeIncident:          func() *staleIncident { return nil },
+	}
 }
 
 func (tm *TopicManager) Start(ctx context.Context) {
-	defer tm.admClient.Close()
+	defer tm.admin.Close()
 
 	ticker := time.NewTicker(tm.reconciliationInterval)
 	defer ticker.Stop()
@@ -85,16 +111,11 @@ func (tm *TopicManager) signalIncident() {
 	}
 }
 
-type incidentPair struct {
-	monitor  *Monitor
-	incident *staleIncident
-}
-
 type incidentRetry struct {
-	pair  incidentPair
-	delay time.Duration
-	ready <-chan time.Time
-	stop  func()
+	incident *staleIncident
+	delay    time.Duration
+	ready    <-chan time.Time
+	stop     func()
 }
 
 func (r *incidentRetry) cancel() {
@@ -116,17 +137,13 @@ func (tm *TopicManager) run(ctx context.Context, ticks <-chan time.Time) {
 	var retry incidentRetry
 	defer retry.cancel()
 	reason := scheduledPass
-	wait := tm.failureDelay
-	if wait == nil {
-		wait = waitForDelay
-	}
 	for ctx.Err() == nil {
 		if err := tm.checkTopic(ctx, reason, ticks, &retry); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			log.Error().Err(err).Msg("failed to reconcile topic - retrying in 5s")
-			if err := wait(ctx, 5*time.Second); err != nil {
+			if err := tm.failureDelay(ctx, 5*time.Second); err != nil {
 				return
 			}
 			reason = scheduledPass
@@ -156,24 +173,32 @@ func waitForDelay(ctx context.Context, delay time.Duration) error {
 	return ctx.Err()
 }
 
-func (tm *TopicManager) maybeReconcileTopic(ctx context.Context) error {
-	return tm.checkTopic(ctx, scheduledPass, nil, nil)
-}
-
-func (tm *TopicManager) checkTopic(ctx context.Context, reason passReason, ticks <-chan time.Time, retry *incidentRetry) error {
+// A successful lock transfers responsibility for unlocking to the caller.
+func (tm *TopicManager) lockReconciliation(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	tm.reconcileMu.Lock()
-	defer tm.reconcileMu.Unlock()
 	if err := ctx.Err(); err != nil {
+		tm.reconcileMu.Unlock()
 		return err
 	}
+	return nil
+}
 
-	if retry == nil {
-		// A direct check neither consumes signals nor owns the loop's timer.
-		return tm.reconcileLocked(ctx, false)
+func (tm *TopicManager) maybeReconcileTopic(ctx context.Context) error {
+	if err := tm.lockReconciliation(ctx); err != nil {
+		return err
 	}
+	defer tm.reconcileMu.Unlock()
+	return tm.reconcileLocked(ctx, false)
+}
+
+func (tm *TopicManager) checkTopic(ctx context.Context, reason passReason, ticks <-chan time.Time, retry *incidentRetry) error {
+	if err := tm.lockReconciliation(ctx); err != nil {
+		return err
+	}
+	defer tm.reconcileMu.Unlock()
 
 	// Merge signals that became ready together or while waiting for
 	// reconcileMu. Drain before sampling so a later incident can't be lost.
@@ -189,15 +214,12 @@ func (tm *TopicManager) checkTopic(ctx context.Context, reason passReason, ticks
 	default:
 	}
 
-	var pair incidentPair
-	if tm.activeIncident != nil {
-		pair = tm.activeIncident()
-	}
-	// A timer covers only its original pair. A wake covers any new
-	// incident, including one that opened while an old wake was queued.
-	pending := pair.incident != nil && pair == retry.pair
+	// The retry holds the original descriptor alive. A wake can instead
+	// cover a new incident, even if it came from a retiring monitor.
+	incident := tm.activeIncident()
+	pending := incident != nil && incident == retry.incident
 	retryDue := reason == incidentTimeout && pending
-	newIncident := woke && pair.incident != nil && !pending
+	newIncident := woke && incident != nil && !pending
 	if reason != scheduledPass && !retryDue && !newIncident {
 		if !pending {
 			retry.cancel()
@@ -213,14 +235,9 @@ func (tm *TopicManager) checkTopic(ctx context.Context, reason passReason, ticks
 	if err := tm.reconcileLocked(ctx, reason != scheduledPass); err != nil {
 		return err
 	}
-	if pair.incident != nil && pair == tm.activeIncident() {
-		retry.pair, retry.delay = pair, delay
-		if tm.newRetryTimer != nil {
-			retry.ready, retry.stop = tm.newRetryTimer(delay)
-		} else {
-			timer := time.NewTimer(delay)
-			retry.ready, retry.stop = timer.C, func() { timer.Stop() }
-		}
+	if incident != nil && incident == tm.activeIncident() {
+		retry.incident, retry.delay = incident, delay
+		retry.ready, retry.stop = tm.newRetryTimer(delay)
 	}
 	return nil
 }
@@ -254,12 +271,9 @@ func (tm *TopicManager) createTopic(ctx context.Context, brokerIDs *set.Set[int3
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	resp, err := createTopicsRequest.RequestWith(ctx, tm.writes)
+	resp, err := createTopicsRequest.RequestWith(ctx, tm.admin)
 	if err := tm.handleCreateResponse(resp, err, brokerIDs); err != nil {
 		return fmt.Errorf("create: %w", err)
-	}
-	if resp.Topics[0].TopicID != (kadm.TopicID{}) {
-		tm.seenTopicID = true
 	}
 	return ctx.Err()
 }
@@ -275,6 +289,9 @@ func (tm *TopicManager) handleCreateResponse(resp *kmsg.CreateTopicsResponse, er
 		return fmt.Errorf("unexpected number of topics in response: %d", len(resp.Topics))
 	}
 	topic := resp.Topics[0]
+	if topic.Topic != tm.topicName {
+		return fmt.Errorf("unexpected create result for topic %q, expected %q", topic.Topic, tm.topicName)
+	}
 	if topic.ErrorCode != 0 && topic.ErrorCode != kerr.TopicAlreadyExists.Code {
 		err := fmt.Errorf("failed to create topic (code %d): %w", topic.ErrorCode, kerr.ErrorForCode(topic.ErrorCode))
 		if topic.ErrorMessage != nil {
@@ -284,6 +301,10 @@ func (tm *TopicManager) handleCreateResponse(resp *kmsg.CreateTopicsResponse, er
 	}
 
 	tm.previousBrokerSet = brokerIDs
+	tm.ids.noteSupport(topic.TopicID)
+	if topic.ErrorCode == 0 {
+		tm.ids.retirePredecessors(topic.TopicID)
+	}
 
 	return nil
 }
@@ -323,10 +344,10 @@ func (tm *TopicManager) deleteTopic(ctx context.Context, id kadm.TopicID) error 
 		return err
 	}
 	if id == (kadm.TopicID{}) {
-		if tm.seenTopicID {
+		if tm.ids.unexpectedZero(id) {
 			return errors.New("refusing name deletion after seeing a topic ID")
 		}
-		result, err := tm.deleteByName(ctx, tm.topicName)
+		result, err := tm.admin.DeleteTopic(ctx, tm.topicName)
 		if err != nil && !errors.Is(err, kerr.UnknownTopicOrPartition) {
 			return err
 		}
@@ -342,7 +363,7 @@ func (tm *TopicManager) deleteTopic(ctx context.Context, id kadm.TopicID) error 
 	req := kmsg.NewDeleteTopicsRequest()
 	req.Version = 6
 	req.Topics = []kmsg.DeleteTopicsRequestTopic{{TopicID: id}}
-	resp, err := req.RequestWith(ctx, tm.writes)
+	resp, err := req.RequestWith(ctx, tm.admin)
 	if err != nil {
 		return err
 	}
@@ -358,7 +379,12 @@ func (tm *TopicManager) deleteTopic(ctx context.Context, id kadm.TopicID) error 
 	}
 	switch result.ErrorCode {
 	case 0, kerr.UnknownTopicID.Code, kerr.UnknownTopicOrPartition.Code:
-		// Even an unknown ID says nothing about the current owner of the name.
+		// An unknown target rules out that ID alone. Only an actual
+		// deletion proves that earlier owners of the name are gone too.
+		if result.ErrorCode == 0 {
+			tm.ids.retirePredecessors(kadm.TopicID{})
+		}
+		tm.ids.retire(id)
 		return ctx.Err()
 	default:
 		return fmt.Errorf("delete (code %d): %w", result.ErrorCode, kerr.ErrorForCode(result.ErrorCode))

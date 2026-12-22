@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/phuslu/log"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -32,15 +33,12 @@ func testMirrorRenewal(t *testing.T) {
 	}
 
 	done := h.start(t)
-	require.Equal(t, 3*time.Second, await(t, h.warming))
+	h.finishWarmup(t)
 	probes := h.producer.takeProbes(t, 3)
 	clock.advance(t, 2*time.Millisecond)
 	healthy, failed, pending := probes[0], probes[1], probes[2]
 	healthy.complete(&healthy.record, nil)
 	failed.complete(&failed.record, kgo.ErrMaxBuffered)
-	h.timer.Reset(0)
-	await(t, h.consumer.polling)
-
 	stale := kgo.FetchPartition{Partition: 2, Err: kerr.UnknownTopicID}
 	before := readFetchSnapshot(t, m)
 	h.consumer.sendFetches(t, kgo.Fetches{namedFetch("destination",
@@ -71,7 +69,7 @@ func testMirrorRenewal(t *testing.T) {
 	require.Equal(t, "source", probe.record.Topic)
 	require.Equal(t, "id", string(probe.record.Key))
 	probe.complete(&probe.record, nil)
-	requireProduceDeltas(t, m, h.before, [3]int{3}, [3]int{1})
+	requireProduceDeltas(t, m, h.before, [3]int{6}, [3]int{1})
 	before = readFetchSnapshot(t, m)
 	require.Equal(t, [3]int{2}, before.e2e)
 	require.Equal(t, before.e2e, before.p2b)
@@ -93,7 +91,7 @@ func testMirrorRenewal(t *testing.T) {
 	require.Same(t, h.producer, m.producerClient)
 	require.Same(t, last, m.consumerClient)
 	require.Equal(t, "id", m.instanceUUID)
-	h.producer.requireClosed(t, [3]int{1, 1, 2})
+	h.producer.requireClosed(t, [3]int{2, 2, 3})
 	for _, c := range []*probeClient{h.consumer, next, last} {
 		c.requireClosed(t, [3]int{})
 	}
@@ -256,7 +254,7 @@ func testMirrorRenewalRetries(t *testing.T) {
 }
 
 func testMirrorRenewalCancellation(t *testing.T) {
-	for _, phase := range []string{"delay", "construction", "retired close"} {
+	for _, phase := range []string{"mixed warning", "delay", "construction", "retired close"} {
 		t.Run(phase, func(t *testing.T) {
 			h := newMonitorHarness(t, true)
 			m := h.monitor
@@ -265,12 +263,24 @@ func testMirrorRenewalCancellation(t *testing.T) {
 			entered := make(chan struct{})
 			next := newProbeClient()
 			calls := 0
+			partitions := []kgo.FetchPartition{{Partition: 1, Err: kerr.UnknownTopicID}}
+			if phase == "mixed warning" {
+				// A mixed poll goes straight from the synchronous warning to renewal.
+				partitions = append(partitions, kgo.FetchPartition{Partition: 0, Records: []*kgo.Record{
+					{Key: []byte(m.instanceUUID), Value: []byte("1")},
+				}})
+				m.incidentLogger = &log.Logger{Writer: log.WriterFunc(func(*log.Entry) (int, error) {
+					close(entered)
+					<-h.ctx.Done()
+					return 0, nil
+				})}
+			}
 			m.pollDelay = func(ctx context.Context, _ time.Duration) error {
 				if phase == "delay" {
 					close(entered)
 					<-ctx.Done()
 				}
-				return nil
+				return ctx.Err()
 			}
 			m.consumerFactory = func() (clients.KgoClient, error) {
 				calls++
@@ -291,9 +301,11 @@ func testMirrorRenewalCancellation(t *testing.T) {
 			h.producer.takeProbes(t, 3)
 			h.timer.Reset(0)
 			await(t, h.consumer.polling)
-			h.consumer.sendFetches(t, kgo.Fetches{namedFetch("destination",
-				kgo.FetchPartition{Partition: 1, Err: kerr.UnknownTopicID})})
+			h.consumer.sendFetches(t, kgo.Fetches{namedFetch("destination", partitions...)})
 			await(t, entered)
+			if phase == "mixed warning" {
+				require.Equal(t, 1, m.e2eStats[0].Len())
+			}
 			// Neither construction nor closing the old client can hold up
 			// the publisher while the consumer is blocked.
 			runPromptly(t, func() { m.publishProbe(h.ctx, 0) })
@@ -305,7 +317,7 @@ func testMirrorRenewalCancellation(t *testing.T) {
 			require.Zero(t, next.polls)
 			h.producer.requireClosed(t, [3]int{2, 1, 1})
 			h.consumer.requireClosed(t, [3]int{})
-			if phase == "delay" {
+			if phase == "delay" || phase == "mixed warning" {
 				require.Zero(t, calls)
 			} else {
 				require.Equal(t, 1, calls)
