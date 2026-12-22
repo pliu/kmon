@@ -42,7 +42,7 @@ A singleton, including ID zero, gets partition 0. A non-nil empty set still yiel
 
 ### When a topic can change
 
-| Confirmed state | Existing action to preserve |
+| Confirmed state | Manager action |
 | --- | --- |
 | Existing topic on the first pass, with no applied baseline and no pending repair | Retain cold provisioning. It can remove an existing topic even with the right count and sorted assignment. Keep the exclusive-name warning. |
 | Same installed ID, count and set with no pending repair | Keep the monitor, UUID and windows. Discovery order, valid leader changes and replica placement alone have no effect. |
@@ -59,8 +59,8 @@ Retain context checks before sending and on return. A transport failure, nil rep
 
 Preserve fresh discovery after ambiguous writes, the one-minute pass budget, cancellable five-second failure retry and separate incident retry schedule. Every subsequent create derives its order from the set selected for that request. Repeating a create on an equal set reproduces the exact assignments.
 
-### Operator and repository documentation
+### Comparing measurements
 
-During implementation update **Topic ownership and recovery** and **Recognizing a stalled partition** in `README.md`. In **Topic reads and managed writes** in `docs/architecture/kmon/modules/kafka.md`, replace the statement about unstable broker order with the ordering step and its scope. Keep the adoption rules in the service contract and the [measurement guidance](measurements.md) consistent.
+The first create after an upgrade can differ from an earlier layout produced by map iteration. The numeric ordering rule applies automatically on future creates. A broker's rank can change when IDs change, even at the same count. External placement, reassignment or adoption can change it on an unchanged set. Check actual assignments for both periods before comparing a partition's [measurements](measurements.md) for a broker. In mirror mode the rule covers the producer topic only and the aggregate label zero cannot identify a broker.
 
-Explain the 2, 7, 11 example and that partition history is comparable across kmon creations using this rule with identical broker IDs. Warn that the first new creation after an upgrade can differ from an older layout. Adding, removing or substituting IDs can change the mapping even at equal counts, and external assignment, reassignment or adoption can do so on an unchanged set. Check the actual Kafka assignment before attributing history to a broker. Preserve the startup warning and mirror limitation. Operators need no migration or manual recreation to enable the rule on future creates.
+See [Kafka clients](kafka.md#topic-reads-and-managed-writes) for request validation and [verification](verification.md#assignment-and-adoption-regressions) for the ordering and adoption cases.

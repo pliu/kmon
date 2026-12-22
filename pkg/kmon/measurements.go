@@ -16,10 +16,12 @@ const failedProbesPerPartition = 8192
 
 // All correlation state belongs to one monitor UUID and is protected by Monitor.mu.
 type probeMeasurements struct {
-	minTimestamp int64
-	active       map[int64]*probeAttempt
-	warmup       map[int64]bool
-	failed       failedProbeHistory
+	minTimestamp       int64
+	active             map[int64]*probeAttempt
+	warmup             map[int64]bool
+	failed             failedProbeHistory
+	consumeGauge       prometheus.Gauge
+	lastConsumeSeconds float64
 }
 
 func (s *probeMeasurements) register(attempt *probeAttempt, now time.Time, warmingUp bool) {
@@ -113,6 +115,13 @@ func (m *Monitor) recordObservation(partition int, timestamp int64, obs fetchObs
 	m.b2cStats[partition].Add(obs.consume.Sub(obs.broker).Milliseconds())
 	m.e2eStats[partition].Add(obs.consume.Sub(sentAt).Milliseconds())
 	m.p2bStats[partition].Add(obs.broker.Sub(sentAt).Milliseconds())
+	// Held observations can be released out of order by producer callbacks.
+	state := &m.measurements[partition]
+	seconds := float64(obs.consume.Unix()) + float64(obs.consume.Nanosecond())/1e9
+	if state.consumeGauge != nil && seconds > state.lastConsumeSeconds {
+		state.lastConsumeSeconds = seconds
+		state.consumeGauge.Set(seconds)
+	}
 	ConsumeMessageCount.WithLabelValues(m.partitionLabel(partition)).Inc()
 }
 

@@ -47,6 +47,7 @@ func testMirrorRenewal(t *testing.T) {
 	)})
 	await(t, next.polling)
 	require.Equal(t, []int{1}, samplesAtRenewal)
+	requireFreshness(t, 1_700_000_000.002)
 	first := m.incident.Load()
 	require.Equal(t, &staleIncident{"id", "destination", 2, kerr.UnknownTopicID, clock.read()}, first)
 	capture.check(t, m, first)
@@ -56,11 +57,14 @@ func testMirrorRenewal(t *testing.T) {
 	// Only partition zero exists on the replacement. The failed timestamp
 	// stays excluded and the pending fetch still needs its original callback.
 	pending.record.Partition, failed.record.Partition = 0, 0
+	clock.advance(t, time.Second)
 	before = readFetchSnapshot(t, m)
 	next.deliver(t, "destination", []*kgo.Record{&failed.record, &pending.record})
 	require.Nil(t, m.incident.Load())
 	before.checkFetch(t, m, [3]int{}, nil)
+	requireFreshness(t, 1_700_000_000.002)
 	pending.complete(&pending.record, nil)
+	requireFreshness(t, 1_700_000_001.002)
 	before.checkConsumeDeltas(t, readMeasurementCounts(t), [3]int{1}, [3]int{})
 
 	// Publish again under the same identity. A new incident can renew immediately.
@@ -80,6 +84,7 @@ func testMirrorRenewal(t *testing.T) {
 	await(t, last.polling)
 	before.checkFetch(t, m, [3]int{1}, map[int]int{0: 1})
 	require.Equal(t, []int{1, 3}, samplesAtRenewal)
+	requireFreshness(t, 1_700_000_001.002)
 	second := m.incident.Load()
 	require.NotNil(t, second)
 	require.NotSame(t, first, second)

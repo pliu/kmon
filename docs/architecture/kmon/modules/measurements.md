@@ -12,11 +12,11 @@ Correlate delivery and consumption within a single monitor UUID. Count real fail
 | Producer result | Captured source target, actual send time, decision time and error. The callback's returned partition is unreliable on rejection. |
 | `handleConsumedRecord(record, consumeTime)` | Check UUID, parse a signed base-10 64-bit timestamp and evaluate correlation under the monitor lock. Use the local poll time for every record from that poll. |
 | `producerAckStats`, `p2bStats`, `b2cStats`, `e2eStats` | Separate maps of `*stats.Stats` per instance. One key per physical partition in normal mode and only key zero in mirror mode. |
-| `metrics.go` | Process-wide Prometheus vectors with decimal `partition` labels. Gauges also carry `quantile` values `p50` and `p99`. No topic, error, UUID or broker label. |
+| `metrics.go` | Process-wide Prometheus vectors with decimal `partition` labels. Latency gauges also carry `quantile` values `p50` and `p99`. No topic, error, UUID or broker label. |
 
 ## Interactions
 
-The physical partition selects the queue, reservation and actual Kafka target. `measurementPartition` selects the counters, correlation history and windows. Use the source target for delivery and the destination record partition for consumption. They coincide in normal mode. Mirror mode always maps to zero, even for a different destination partition or a fetch error.
+The physical partition selects the queue, reservation and actual Kafka target. `measurementPartition` selects the counters, freshness gauges, correlation history and windows. Use the source target for delivery and the destination record partition for consumption. They coincide in normal mode. Mirror mode always maps to zero, even for a different destination partition or a fetch error.
 
 Register the attempt before calling Produce. Within a measurement index, `probeMeasurements.register` assigns the greater of wall-clock Unix nanoseconds and the next allowed timestamp, initially the minimum signed 64-bit value. Advance the minimum to the issued value plus one. Keep the monotonic send instant separately. This distinguishes simultaneous mirror sends and repeated wall times. Clock adjustments can still affect wall-time durations.
 
@@ -30,6 +30,7 @@ Ignore records with a foreign key, an invalid or overflowing timestamp, a stoppe
 
 | Matching timestamp | Action |
 | --- | --- |
+| Timestamp registered during the three-second warmup | Exclude even a delayed mirror copy. An acknowledgement can still count toward producer success and acknowledgement latency. |
 | Pending and live | Hold the first observation only. Emit nothing until timely acknowledgement. |
 | Submitted and expired with callback outstanding | Ignore copies. Keep the active identity until release. |
 | Timely success with held observation | Publish that observation once with the original times. Remove the active identity. |
@@ -58,29 +59,51 @@ Use integer milliseconds. Zero duration is valid. Let send denote the encoded wi
 | Eligible consumption | `kmon_consume_message_count` +1 | Producer to broker = broker minus send. Broker to consumer = consume minus broker. End to end = consume minus send. |
 | Ignored record, poll cancellation, client closure, duplicate completion or late callback | None | None |
 
+The counter vectors have only the `partition` label. A topic-level fetch error in ordinary mode can increment the failure counter at `partition="-1"` without creating any gauges.
+
 Only `recordObservation` credits consume success and its three windows, including release of a held observation. The [poll path](fetch-recovery.md) counts errors separately. A mixed result can increase both counters for different events. Logging suppression and recovery coalescing never suppress a failure increment.
 
 `internal/stats.Stats` keeps a mutex, an insertion-ordered ring, a running sum and a ranked red-black tree with multiplicities. Expire observations older than the window on insertion and access. The zero-based rank is the floor of (count - 1) × percentile / 100. Empty windows have no average or percentile.
 
-After warmup, refresh each family independently every second at each measurement index. Each gauge carries the decimal `partition` label and a `quantile` label of `p50` or `p99`.
+### Consumption freshness
 
-| Latency family | Gauge |
+The monitor publishes two gauges per measurement index from startup through [retirement](monitor-lifecycle.md). Both have only the decimal `partition` label.
+
+| Gauge | Value |
 | --- | --- |
-| Acknowledgement | `kmon_producer_ack_quantile` |
-| Producer-to-broker | `kmon_p2b_message_latency_quantile` |
-| Broker-to-consumer | `kmon_b2c_message_latency_quantile` |
-| End-to-end | `kmon_e2e_message_latency_quantile` |
+| `kmon_partition_active` | 1 throughout warmup, sampling and stalls. An absent label has no active owner. |
+| `kmon_last_successful_consume_timestamp_seconds` | 0 before the first eligible record, then the greatest eligible local poll time in Unix seconds, including fractional seconds. |
 
-The first refresh that finds an empty window removes both series for that family and partition. The first refresh with fresh samples publishes both again. With one observation, both quantiles equal that sample, including 0 ms. Timely acknowledgements can keep their pair current while consumption stalls and the other three pairs expire.
+`recordObservation` updates the timestamp alongside the consume counter under `Monitor.mu`. A held observation contributes its original poll time after timely acknowledgement. Reordered callbacks cannot move the gauge backwards. A rejected record, a failed fetch or an acknowledgement alone cannot advance it. No ticker or scrape is needed to record a success.
+
+Window expiry leaves both gauges in place. With a new monitor, each timestamp starts at zero. A mirror consumer renewal keeps the existing value because the monitor continues. Any eligible destination record can advance the shared index zero.
+
+### Latency refresh and expiry
+
+| Monitor window | Gauge vector | Metric | Sample in integer milliseconds |
+| --- | --- | --- | --- |
+| `producerAckStats` | `ProducerAckLatencyQuantile` | `kmon_producer_ack_quantile` | Timely acknowledgement decision minus actual send |
+| `p2bStats` | `P2BMessageLatencyQuantile` | `kmon_p2b_message_latency_quantile` | Broker timestamp minus encoded send time |
+| `b2cStats` | `B2CMessageLatencyQuantile` | `kmon_b2c_message_latency_quantile` | Poll time minus broker timestamp |
+| `e2eStats` | `E2EMessageLatencyQuantile` | `kmon_e2e_message_latency_quantile` | Poll time minus encoded send time |
+
+`monitorClock.quantileTicker` takes a duration and returns a receive-only time channel and a stop function. `newMonitorWithClients` supplies the production factory using `time.NewTicker`. In `pkg/kmon/measurements.go`, `updateQuantilesLoop(ctx)` requests one second, defers the stop function, calls `refreshQuantiles(ctx)` synchronously once per delivered tick and exits on cancellation.
+
+`updateQuantiles` takes the monitor context, one `*stats.Stats`, its `*prometheus.GaugeVec` and the decimal partition label. It passes the ordered percentile values and availability to [guarded publication](monitor-lifecycle.md).
+
+1. Read percentiles 50 and 99 together in that order. `Stats.Percentile` expires entries and reads both ranks under the window mutex. Use its availability result directly. A separate length read could observe a different window. Each zero-based rank is the floor of (count - 1) times the percentile divided by 100.
+2. Commit through the monitor's ownership guard. For a populated result obtain both children with `WithLabelValues` and set the values as `float64`. Preserve signed results, equal ranks and zero. A single sample supplies both quantiles.
+3. For an unavailable result, read no values. The owner removes both children with `DeleteLabelValues` for that exact partition, attempting both even when one is already absent. No creating accessor, substitute value, NaN, error or counter increment belongs on this path.
+4. On the first populated refresh after expiry, acquire fresh children. In client_golang v1.23.2 a deleted child handle is detached from exposition. Keep no cached handle across deletion. Leave all vectors registered and never reset a whole vector.
+
+The refresh iterates the immutable acknowledgement map keys. It computes the partition label once per key and visits every family independently. Acknowledgements can keep their pair current while consumption stalls and the other three pairs expire. A sample arriving after a window read participates in the next refresh. Scrapes, probe failures and incident notifications never trigger extra refreshes.
 
 Sample age starts at insertion into the window, independently of the five-second delivery deadline from probe admission. The default `statsWindowSeconds` is 60. [`TestQuantileRefresh`](../../../../pkg/kmon/quantile_refresh_test.go) uses a five-second window and whole-second refreshes. The stalled partition's last samples at second 0 still count at second 5. All four pairs disappear at second 6. In the test, fresh samples arrive just in time for the refresh at second 8, which restores all four pairs.
 
 On stop or confirmed withdrawal, immediately clear every pair the outgoing monitor still owns, including those for dropped partitions. Cleanup precedes replacement and does not wait for client shutdown. A late refresh from the old monitor cannot change the replacement's gauges. [`TestQuantileLifecycle`](../../../../pkg/kmon/quantile_lifecycle_test.go) covers this handoff even when the partition count shrinks. All four success and failure counters remain cumulative within the process across expiry and replacement, including for removed partitions.
 
-### README guidance for operators
+### Interpreting a scrape
 
-Explain that on a successful scrape a missing `p50` and `p99` pair means kmon exports no current quantile for that family and partition. A visible 0 ms is a valid measurement. A pair can be absent before the first populated refresh, after expiry, during a repair gap or warmup, or after partition removal. Scrapes can overlap a refresh or withdrawal, so operators may see the change on a later scrape. Removing gauges leaves Prometheus history intact.
+A successful scrape may omit both quantiles before the first populated refresh, after expiry, during warmup or repair, or after partition removal. Scrapes can overlap updates. A gather started after a completed refresh or withdrawal reflects that change. Prometheus retains the stored history.
 
-Explain how rates of `kmon_consume_message_count` track eligible local observations and `kmon_consume_message_failure_count` tracks each surfaced Kafka fetch error, including repeats during one logged incident. Explain the error-only backoff, early producer identity check, adoption of a compatible replacement and automatic recreation after confirmed absence. Each replacement monitor starts with empty windows and a three-second warmup. Warmup probes can contribute acknowledgements, but their records contribute no consume counts or latency samples. Renewing only the consumer subscription for an externally restored mirror destination preserves the monitor and its windows.
-
-Keep the stalled partition example. Compare rates or deltas for produce failures, acknowledgements, consumes and fetch failures over the same interval on the affected partition and healthy peers. Flat successes with rising produce failures on partition 1 while partitions 0 and 2 advance can indicate a stall. On recovery, successes resume and each expired pair returns on its first populated refresh. Missing quantiles alone cannot identify a failed broker. Overload and ordinary producer errors can also cause failures. Check the current Kafka assignment before identifying the broker. Mirror mode aggregates successes, failures and windows under `partition="0"`, so it cannot isolate the stalled source.
+Use the [freshness alert](../../../../README.md#alerting-on-stalled-consumption) to detect a stalled partition independently of latency expiry. Compare the four counter rates over the same interval with healthy peers. If produce failures rise while both success counters flatten on partition 1 and partitions 0 and 2 advance, check for overload, producer errors and broker availability. Check [actual replica placement](topic-assignment.md) before attributing a stall to a broker. Mirror aggregation cannot isolate a stalled source.

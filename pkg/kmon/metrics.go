@@ -13,17 +13,35 @@ type quantilePair struct {
 	partition string
 }
 
-// The vectors are shared across monitors. Serialize each pair's writes and
-// ownership transfer with retirement so a late refresh cannot restore it.
+// Serialize ownership transfers and retirement across monitors sharing labels.
 var (
-	quantilesMu    sync.Mutex
-	quantileOwners = make(map[quantilePair]*Monitor)
+	gaugesMu        sync.Mutex
+	quantileOwners  = make(map[quantilePair]*Monitor)
+	freshnessOwners = make(map[string]*Monitor)
 )
 
+// Run before starting any workers, including those sending warmup probes.
+func (m *Monitor) startFreshness(ctx context.Context) {
+	gaugesMu.Lock()
+	defer gaugesMu.Unlock()
+	if m.gaugesRetired || ctx.Err() != nil {
+		return
+	}
+	for p := range m.measurements {
+		label := m.partitionLabel(p)
+		// Each monitor caches its own gauge. Detach the previous child so
+		// late observations can never update a replacement's timestamp.
+		LastSuccessfulConsumeTimestampSeconds.DeleteLabelValues(label)
+		m.measurements[p].consumeGauge = LastSuccessfulConsumeTimestampSeconds.WithLabelValues(label)
+		PartitionActive.WithLabelValues(label).Set(1)
+		freshnessOwners[label] = m
+	}
+}
+
 func (m *Monitor) commitQuantiles(ctx context.Context, gauge *prometheus.GaugeVec, partition string, values []int64, available bool) {
-	quantilesMu.Lock()
-	defer quantilesMu.Unlock()
-	if m.quantilesRetired || ctx.Err() != nil {
+	gaugesMu.Lock()
+	defer gaugesMu.Unlock()
+	if m.gaugesRetired || ctx.Err() != nil {
 		return
 	}
 	pair := quantilePair{gauge, partition}
@@ -36,7 +54,7 @@ func (m *Monitor) commitQuantiles(ctx context.Context, gauge *prometheus.GaugeVe
 	quantileOwners[pair] = m
 }
 
-// Caller holds quantilesMu.
+// Caller holds gaugesMu.
 func (m *Monitor) deleteQuantilesLocked(pair quantilePair) {
 	if quantileOwners[pair] != m {
 		return
@@ -46,19 +64,40 @@ func (m *Monitor) deleteQuantilesLocked(pair quantilePair) {
 	delete(quantileOwners, pair)
 }
 
-func (m *Monitor) retireQuantiles() {
-	quantilesMu.Lock()
-	defer quantilesMu.Unlock()
-	if m.quantilesRetired {
+func (m *Monitor) retireGauges() {
+	gaugesMu.Lock()
+	defer gaugesMu.Unlock()
+	if m.gaugesRetired {
 		return
 	}
-	m.quantilesRetired = true
+	m.gaugesRetired = true
 	for pair := range quantileOwners {
 		m.deleteQuantilesLocked(pair)
+	}
+	for label, owner := range freshnessOwners {
+		if owner == m {
+			PartitionActive.DeleteLabelValues(label)
+			LastSuccessfulConsumeTimestampSeconds.DeleteLabelValues(label)
+			delete(freshnessOwners, label)
+		}
 	}
 }
 
 var (
+	PartitionActive = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "kmon_partition_active",
+			Help: "1 while the current monitor expects probes on this partition, including warmup",
+		},
+		[]string{"partition"},
+	)
+	LastSuccessfulConsumeTimestampSeconds = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "kmon_last_successful_consume_timestamp_seconds",
+			Help: "Unix time in seconds of the latest eligible consume, or 0 before the first success",
+		},
+		[]string{"partition"},
+	)
 	E2EMessageLatencyQuantile = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kmon_e2e_message_latency_quantile",

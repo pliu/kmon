@@ -45,6 +45,7 @@ func (m *Monitor) startPublishing(parent context.Context) func() {
 	ctx, cancel := context.WithCancel(parent)
 	m.parent = parent
 	if parent.Err() == nil {
+		m.startFreshness(parent)
 		m.publishers = make([]partitionPublisher, m.partitions)
 		for p := range m.publishers {
 			queue := make(chan *probeAttempt, m.partitionLimit)
@@ -65,7 +66,7 @@ func (m *Monitor) startPublishing(parent context.Context) func() {
 		}
 		m.mu.Unlock()
 		cancel()
-		m.retireQuantiles()
+		m.retireGauges()
 		m.work.Wait()
 
 		m.closeClients()

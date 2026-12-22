@@ -126,6 +126,11 @@ func testWarmupMeasurements(t *testing.T, mirror bool) {
 	await(t, h.consumer.polling)
 	initial[1].complete(&kgo.Record{}, nil)
 	before.check(t, m, [3]int{1, 1, 1}, [3]int{}, [3]int{})
+	if mirror {
+		requireFreshness(t, 0)
+	} else {
+		requireFreshness(t, 0, 0, 0)
+	}
 
 	// A delayed mirror copy of a warmup probe must stay excluded. A real
 	// three-second delay on the next probe must still be measured.
@@ -140,6 +145,11 @@ func testWarmupMeasurements(t *testing.T, mirror bool) {
 	p := m.measurementPartition(1)
 	require.Equal(t, []int64{2998}, m.b2cStats[p].Values())
 	require.Equal(t, []int64{3000}, m.e2eStats[p].Values())
+	if mirror {
+		requireFreshness(t, 1_700_000_006)
+	} else {
+		requireFreshness(t, 0, 1_700_000_006, 0)
+	}
 }
 
 func testHealthyMeasurements(t *testing.T, mirror bool) {
