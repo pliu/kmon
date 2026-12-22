@@ -2,16 +2,22 @@ package kmon
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pliu/kmon/internal/stats"
+	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func TestQuantileLifecycle(t *testing.T) {
+	t.Run("withdraw during refresh and shrink", func(t *testing.T) { testQuantileHandoff(t, 2) })
+	t.Run("withdraw after refresh and replace in place", func(t *testing.T) { testQuantileHandoff(t, 3) })
+	t.Run("withdraw before start", testQuantilePreStartWithdrawal)
 	t.Run("standalone cancellation before close", testQuantileStop)
 	for _, phase := range []string{"before start", "during warmup", "before first tick"} {
 		t.Run(phase, func(t *testing.T) { testEarlyQuantileStop(t, phase) })
@@ -188,4 +194,221 @@ func testQuantileOwnership(t *testing.T) {
 	quantilesMu.Lock()
 	defer quantilesMu.Unlock()
 	require.Empty(t, quantileOwners)
+}
+
+// Only the selected window uses this clock. The test arms it once, after
+// all probe callbacks and fetches have finished inserting their samples.
+type pausedWindowClock struct {
+	*manualClock
+	arm, entered, release chan struct{}
+}
+
+func (c *pausedWindowClock) Now() time.Time {
+	select {
+	case <-c.arm:
+		close(c.entered)
+		<-c.release
+	default:
+	}
+	return c.manualClock.Now()
+}
+
+type managedQuantiles struct {
+	m       *Monitor
+	client  *probeClient
+	clock   *manualClock
+	ticker  *controlledQuantileTicker
+	closing chan struct{}
+	calls   [3]int
+}
+
+func installQuantiles(t *testing.T, k *KMon, id string, partitions int, pause *pausedWindowClock, holdClose <-chan struct{}, counts messageCounters) *managedQuantiles {
+	t.Helper()
+	client := newProbeClient()
+	client.holdCallbacks()
+	h := &managedQuantiles{client: client, closing: make(chan struct{})}
+	client.onClose = func() {
+		close(h.closing)
+		if holdClose != nil {
+			<-holdClose
+		}
+	}
+	var warming <-chan time.Duration
+	var timer *time.Timer
+	k.newMonitor = func(_ *config.KMonConfig, n int) (*Monitor, error) {
+		m := NewMonitorWithClients(client, "source", client, id, n, time.Hour, 5*time.Second, false)
+		h.m = m
+		h.clock = useQuantileClock(m)
+		if pause != nil {
+			pause.manualClock = h.clock
+			m.producerAckStats[0] = stats.NewStatsWithClock(5*time.Second, pause)
+		}
+		h.ticker = controlQuantileTicker(m)
+		warming, timer = controlWarmup(t, m)
+		return m, nil
+	}
+	k.doneReconcilingCallback(partitions)
+	require.Same(t, h.m, k.currentMonitor())
+	require.Equal(t, 3*time.Second, await(t, warming))
+	requireMeasurements(t, latencyGauges{}, counts)
+	for p, probe := range client.takeProbes(t, partitions) {
+		probe.complete(&probe.record, kgo.ErrMaxBuffered)
+		counts[counterSeries{produceFailureMetric, strconv.Itoa(p)}]++
+		h.calls[p]++
+	}
+	h.clock.advance(t, 3*time.Second)
+	timer.Reset(0)
+	await(t, client.polling)
+	require.Equal(t, time.Second, await(t, h.ticker.started))
+	return h
+}
+
+// Send one successful probe per partition and include a fetch error for
+// each in the same poll. The next poll leaves the windows idle for refresh.
+func (h *managedQuantiles) publish(t *testing.T, base int, counts messageCounters) latencyGauges {
+	t.Helper()
+	want := latencyGauges{}
+	for p := range h.m.partitions {
+		h.m.publishProbe(h.m.parent, p)
+		probe := await(t, h.client.probes)
+		await(t, probe.returned)
+		h.calls[p]++
+		n := base + p
+		h.clock.advance(t, time.Duration(n)*time.Millisecond)
+		probe.complete(&probe.record, nil)
+		probe.record.Timestamp = wireTime(t, probe).Add(time.Duration(2*n) * time.Millisecond)
+		h.clock.advance(t, time.Duration(4*n)*time.Millisecond)
+		h.client.sendFetches(t, kgo.Fetches{namedFetch("source",
+			kgo.FetchPartition{Partition: int32(p), Records: []*kgo.Record{&probe.record}},
+			kgo.FetchPartition{Partition: int32(p), Err: kerr.RequestTimedOut},
+		)})
+		await(t, h.client.polling)
+		label := strconv.Itoa(p)
+		for _, name := range []string{producedMetric, consumedMetric, consumeFailureMetric} {
+			counts[counterSeries{name, label}]++
+		}
+		for name, value := range map[string]int{ackMetric: n, p2bMetric: 2 * n, b2cMetric: 3 * n, e2eMetric: 5 * n} {
+			want.pair(name, label, float64(value), float64(value))
+		}
+	}
+	h.m.refreshQuantiles(h.m.parent)
+	requireMeasurements(t, want, counts)
+	return want
+}
+
+func testQuantileHandoff(t *testing.T, nextPartitions int) {
+	ctx, cancel := context.WithCancel(context.Background())
+	k := &KMon{rootCtx: ctx, topicManager: &TopicManager{}}
+	t.Cleanup(func() {
+		cancel()
+		runPromptly(t, k.monitorWG.Wait)
+	})
+
+	_, counts := gatherMeasurements(t)
+	pause := &pausedWindowClock{arm: make(chan struct{}, 1), entered: make(chan struct{}), release: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(pause.release) })
+	defer resume()
+	a := installQuantiles(t, k, "A", 3, pause, nil, counts)
+	a.publish(t, 10, counts)
+	if nextPartitions < a.m.partitions {
+		pause.arm <- struct{}{}
+		a.ticker.tick(t, a.clock.Now())
+		await(t, pause.entered)
+	}
+
+	// Stop also retires gauges. Hold cancellation so it cannot mask a
+	// missing cleanup in the callback, even when the refresh has finished.
+	childCancel := k.monitorCancelFunc
+	beforeCancel := make(chan *Monitor, 1)
+	forward := make(chan struct{})
+	allowCancel := sync.OnceFunc(func() { close(forward) })
+	k.monitorCancelFunc = func() {
+		beforeCancel <- k.currentMonitor()
+		<-forward
+		childCancel()
+	}
+	withdrawn := make(chan struct{})
+	t.Cleanup(func() {
+		allowCancel()
+		await(t, withdrawn)
+	})
+	go func() {
+		defer close(withdrawn)
+		k.topicManager.reconcileMu.Lock()
+		defer k.topicManager.reconcileMu.Unlock()
+		k.changeDetectedCallback()
+	}()
+	require.Nil(t, await(t, beforeCancel))
+	requireMeasurements(t, latencyGauges{}, counts)
+	requireRetired(t, a.m)
+	allowCancel()
+	await(t, withdrawn)
+	require.Nil(t, k.currentMonitor())
+	require.Nil(t, k.monitorCancelFunc)
+	requireMeasurements(t, latencyGauges{}, counts)
+
+	releaseClose := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releaseClose) })
+	defer unblock()
+	b := installQuantiles(t, k, "B", nextPartitions, nil, releaseClose, counts)
+	want := b.publish(t, 30, counts)
+	resume()
+	await(t, a.closing)
+	await(t, a.ticker.stopped)
+	requireMeasurements(t, want, counts)
+
+	live := context.Background()
+	a.m.commitQuantiles(live, ProducerAckLatencyQuantile, "0", []int64{1, 2}, true)
+	requireMeasurements(t, want, counts)
+	a.m.commitQuantiles(live, ProducerAckLatencyQuantile, "2", []int64{3, 4}, true)
+	requireMeasurements(t, want, counts)
+	a.m.commitQuantiles(live, ProducerAckLatencyQuantile, "0", nil, false)
+	requireMeasurements(t, want, counts)
+	a.m.retireQuantiles()
+	requireMeasurements(t, want, counts)
+
+	b.clock.advance(t, 6*time.Second)
+	b.publish(t, 50, counts)
+	cancel()
+	await(t, b.closing)
+	await(t, b.ticker.stopped)
+	require.Same(t, b.m, k.currentMonitor())
+	requireRetired(t, b.m)
+	requireMeasurements(t, latencyGauges{}, counts)
+	unblock()
+	runPromptly(t, k.monitorWG.Wait)
+	a.client.requireClosed(t, a.calls)
+	b.client.requireClosed(t, b.calls)
+	requireMeasurements(t, latencyGauges{}, counts)
+}
+
+func testQuantilePreStartWithdrawal(t *testing.T) {
+	_, counts := gatherMeasurements(t)
+	k := &KMon{}
+	k.changeDetectedCallback()
+	h, _, ticker := standaloneQuantiles(t)
+	defer h.cancel()
+	// Model the gap between storing the pointer and running Start. Give
+	// Start a live context to isolate permanent retirement from cancellation.
+	k.monitor.Store(h.monitor)
+	k.changeDetectedCallback()
+	k.changeDetectedCallback()
+	require.Nil(t, k.currentMonitor())
+	requireRetired(t, h.monitor)
+	done := h.start(t)
+	await(t, h.warming)
+	probe := await(t, h.producer.probes)
+	probe.complete(&probe.record, nil)
+	counts[counterSeries{producedMetric, "0"}]++
+	h.timer.Reset(0)
+	await(t, h.consumer.polling)
+	require.Equal(t, time.Second, await(t, ticker.started))
+	h.monitor.refreshQuantiles(h.ctx)
+	requireMeasurements(t, latencyGauges{}, counts)
+	h.cancel()
+	await(t, done)
+	await(t, ticker.stopped)
+	h.producer.requireClosed(t, [3]int{1})
+	requireRetired(t, h.monitor)
+	requireMeasurements(t, latencyGauges{}, counts)
 }
