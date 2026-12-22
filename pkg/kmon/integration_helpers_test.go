@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,8 +33,8 @@ func integrationBrokers(value string, set bool) ([]string, error) {
 	seeds := strings.Split(value, ",")
 	for i, entry := range seeds {
 		seed := strings.TrimSpace(entry)
-		host, port, err := net.SplitHostPort(seed)
-		if err != nil || host == "" || strings.IndexFunc(host, unicode.IsSpace) >= 0 || strings.ContainsAny(host, "/?#@") {
+		host, _, err := net.SplitHostPort(seed)
+		if err != nil || strings.IndexFunc(host, unicode.IsSpace) >= 0 {
 			return nil, fmt.Errorf("invalid KMON_TEST_BROKERS address %q", entry)
 		}
 		if strings.HasPrefix(seed, "[") {
@@ -43,10 +42,10 @@ func integrationBrokers(value string, set bool) ([]string, error) {
 				return nil, fmt.Errorf("invalid IPv6 seed %q", entry)
 			}
 		}
-		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-			return nil, fmt.Errorf("invalid KMON_TEST_BROKERS port in %q", entry)
-		}
 		seeds[i] = seed
+	}
+	if err := validateKafkaSeeds(seeds); err != nil {
+		return nil, fmt.Errorf("invalid KMON_TEST_BROKERS: %w", err)
 	}
 	return seeds, nil
 }

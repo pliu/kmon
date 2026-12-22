@@ -133,7 +133,10 @@ func TestIntegrationFixture(t *testing.T) {
 		seeds, err = integrationBrokers("  broker:1 , [::1]:65535 , 127.0.0.1:09092 ", true)
 		require.NoError(t, err)
 		require.Equal(t, []string{"broker:1", "[::1]:65535", "127.0.0.1:09092"}, seeds)
-		for _, bad := range []string{"", "  ", ",a:1", "a:1, ", "a:1,,b:2", "a:1,b", ":12", "a:", "a:0", "a:65536", "a:-1", "a:+1", "a:1.0", "a:0x10", "a: 2", "a b:1", "::1:9092", "[bad]:90"} {
+		for _, bad := range []string{"", "  ", ",a:1", "a:1, ", "a:1,,b:2", "a:1,b", ":12", "a:", "a:0", "a:65536", "a:-1", "a:+1", "a:1.0", "a:0x10", "a: 2", "a b:1", "::1:9092", "[bad]:90",
+			"[127.0.0.1]:9092", "broker:1, host..name:9092", "-broker:9092", "broker-:9092",
+			strings.Repeat("b", 64) + ":9092",
+		} {
 			_, err := integrationBrokers(bad, true)
 			require.Error(t, err, bad)
 		}
