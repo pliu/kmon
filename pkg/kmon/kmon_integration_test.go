@@ -31,7 +31,7 @@ func TestKMonIntegration(t *testing.T) {
 	require.NoError(t, err)
 	kmon.topicManager.reconciliationInterval = 3 * time.Second
 	topic.owned = true
-	topic.f.start("KMon", kmon.Start, kmon.monitorWG.Wait)
+	topic.f.startKMon(kmon)
 
 	first := waitForRecovery(t, topic, kmon, "startup", true)
 
@@ -94,6 +94,11 @@ func recreateWithFourPartitions(t *testing.T, topic *fixtureTopic, kmon *KMon, f
 }
 
 func TestIntegrationRecoveryObservation(t *testing.T) {
+	t.Run("normal growth", testNormalGrowth)
+	t.Run("mirror growth", testMirrorGrowth)
+	t.Run("growth requires correct topic IDs", testGrowthTopicIDs)
+	t.Run("extra installation between reads", testExtraInstallation)
+	t.Run("growth deadline", testGrowthDeadline)
 	newMonitor := func(id string, populated bool) *Monitor {
 		client := &MockKgoClient{}
 		m := NewMonitorWithClients(client, "test", client, id, 3, time.Second, time.Minute, false)
@@ -253,4 +258,229 @@ func TestIntegrationRecoveryObservation(t *testing.T) {
 		require.True(t, mu.TryLock())
 		mu.Unlock()
 	})
+}
+
+func stubRecovery(t *testing.T, mirror bool, age time.Duration) (*integrationPhase, *fixtureStub, *KMon) {
+	t.Helper()
+	f, s, k, start := stubService(t, mirror)
+	fault, err := f.topics[0].beginFault(k, start)
+	require.NoError(t, err)
+	t0 := time.Now().Add(-age)
+	fault.initiated = t0.Add(-time.Millisecond)
+	f.events.record(staleIncident{"A", start.monitor.consumerTopic, 2, kerr.UnknownTopicID, t0})
+	p, err := fault.waitRecovery()
+	require.NoError(t, err)
+	t.Cleanup(p.cancel)
+	if !mirror {
+		client := &MockKgoClient{}
+		b := NewMonitorWithClients(client, "test", client, "B", 3, time.Second, time.Minute, false)
+		f.events.install(b)
+		k.monitor.Store(b)
+	}
+	s.events = nil
+	return p, s, k
+}
+
+func testGrowthTopicIDs(t *testing.T) {
+	replacement := kadm.TopicID{3}
+	for _, tc := range []struct {
+		name             string
+		mirror           bool
+		wrongTopic       string
+		wrongID          kadm.TopicID // Zero keeps the original ID from stubService.
+		exactDestination kadm.TopicID
+	}{
+		{name: "original topic on replacement monitor", wrongTopic: "test"},
+		{name: "original destination on unchanged mirror", mirror: true, wrongTopic: "destination"},
+		{name: "changed mirror source", mirror: true, wrongTopic: "test", wrongID: kadm.TopicID{5}},
+		{name: "unexpected mirror destination", mirror: true, wrongTopic: "destination", wrongID: kadm.TopicID{4}, exactDestination: replacement},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, s, k := stubRecovery(t, tc.mirror, time.Second)
+			m := k.currentMonitor()
+			addZeroSamples(m)
+			original := s.list
+			polls := 0
+			s.list = func(ctx context.Context, name string) (kadm.TopicDetails, error) {
+				details, err := original(ctx, name)
+				if name == p.topic.name {
+					polls++
+					require.LessOrEqual(t, polls, 4)
+					addZeroSamples(m)
+				}
+				// Every vector qualifies on counts alone. Only the first two
+				// polls have a wrong ID, so neither can supply the baseline.
+				td := details[name]
+				if polls <= 2 && name == tc.wrongTopic {
+					if tc.wrongID != (kadm.TopicID{}) {
+						td.ID = tc.wrongID
+					}
+				} else if name == p.fault.subscribed {
+					td.ID = replacement
+				}
+				details[name] = td
+				return details, err
+			}
+			result, err := p.waitGrowth(k, serviceTarget{destinationID: tc.exactDestination, minConsume: 2})
+			require.NoError(t, err)
+			require.Equal(t, 4, polls)
+			if tc.mirror {
+				require.Equal(t, p.fault.start.id, result.id)
+				require.Equal(t, replacement, result.destinationID)
+			} else {
+				require.Equal(t, replacement, result.id)
+			}
+			require.Equal(t, 4, p.growth.first.stats.counts["e2eStats"][0])
+			require.Equal(t, 5, result.stats.counts["e2eStats"][0])
+		})
+	}
+}
+
+func testNormalGrowth(t *testing.T) {
+	p, s, k := stubRecovery(t, false, 5*time.Second)
+	m := k.currentMonitor()
+	addZeroSamples(m)
+	s.list = func(ctx context.Context, name string) (kadm.TopicDetails, error) {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.LessOrEqual(t, time.Until(deadline), 2*time.Second)
+		td := fixtureLayout()
+		switch len(s.events) {
+		case 1:
+			td.ID = kadm.TopicID{8} // Fresh, but not the expected replacement.
+		case 2:
+			require.Nil(t, p.growth.first.monitor)
+			addZeroSamples(m)
+		case 3:
+			require.Same(t, m, p.growth.first.monitor)
+			return nil, kerr.RequestTimedOut
+		case 4:
+			m.producerAckStats[0].Add(0)
+		case 5:
+			addZeroSamples(m)
+		default:
+			t.Fatal("missed complete growth")
+		}
+		return kadm.TopicDetails{name: td}, nil
+	}
+	result, err := p.waitGrowth(k, serviceTarget{id: fixtureLayout().ID})
+	require.NoError(t, err)
+	require.Len(t, s.events, 5)
+	require.Same(t, m, result.monitor)
+	require.Equal(t, 2, p.growth.first.stats.counts["producerAckStats"][0])
+	require.Equal(t, 4, result.stats.counts["producerAckStats"][0])
+}
+
+func testMirrorGrowth(t *testing.T) {
+	p, s, k := stubRecovery(t, true, time.Second)
+	m := k.currentMonitor()
+	dest := p.fault.start.destination
+	original := s.list
+	target := serviceTarget{destinationID: kadm.TopicID{3}, minConsume: 2}
+	addZeroSamples(m)
+	reads := 0
+	s.list = func(ctx context.Context, name string) (kadm.TopicDetails, error) {
+		details, err := original(ctx, name)
+		td := details[name]
+		if name == "test" {
+			reads++
+		} else {
+			td.ID = target.destinationID
+			switch reads {
+			case 1:
+				m.b2cStats[0].Add(0)
+			case 2:
+				m.p2bStats[0].Add(0)
+			case 3:
+				require.Nil(t, p.growth.first.monitor)
+				m.e2eStats[0].Add(0)
+			case 4:
+				require.Same(t, m, p.growth.first.monitor)
+				addZeroSamples(m)
+			}
+		}
+		details[name] = td
+		return details, err
+	}
+	result, err := p.waitGrowth(k, target)
+	require.NoError(t, err)
+	require.Equal(t, 4, reads)
+	require.Same(t, m, result.monitor)
+	require.Equal(t, target.destinationID, result.destinationID)
+	require.Equal(t, p.fault.start.id, result.id)
+	require.Equal(t, 1, p.growth.first.stats.counts["producerAckStats"][0])
+	require.Equal(t, 2, p.growth.first.stats.counts["e2eStats"][0])
+
+	target.destination = dest
+	target.id = result.id
+	target.unchanged = &result
+	require.True(t, target.matches(result))
+	for _, family := range []string{"p2bStats", "b2cStats", "e2eStats"} {
+		below := result
+		below.stats, err = observeMonitor(m, 3, true)
+		require.NoError(t, err)
+		below.stats.counts[family][0] = target.minConsume - 1
+		require.False(t, target.matches(below), family)
+	}
+	for _, change := range []func(*serviceObservation){
+		func(o *serviceObservation) { o.monitor = &Monitor{} },
+		func(o *serviceObservation) { o.stats.uuid = "C" },
+		func(o *serviceObservation) { o.id[0]++ },
+		func(o *serviceObservation) { o.destinationID[0]++ },
+	} {
+		other := result
+		change(&other)
+		require.False(t, target.matches(other))
+	}
+}
+
+func testExtraInstallation(t *testing.T) {
+	p, s, k := stubRecovery(t, false, time.Second)
+	m := k.currentMonitor()
+	addZeroSamples(m)
+	s.list = func(_ context.Context, name string) (kadm.TopicDetails, error) {
+		if len(s.events) == 2 {
+			// Both pointer loads still see B, even with complete growth.
+			p.topic.f.events.install(&Monitor{instanceUUID: "C"})
+			addZeroSamples(m)
+		}
+		return kadm.TopicDetails{name: fixtureLayout()}, nil
+	}
+	_, err := p.waitGrowth(k, serviceTarget{})
+	require.ErrorContains(t, err, "extra monitor installation")
+	for _, id := range []string{"A", "B", "C"} {
+		require.ErrorContains(t, err, fmt.Sprintf("UUID=%q", id))
+	}
+	require.Len(t, s.events, 2)
+}
+
+func testGrowthDeadline(t *testing.T) {
+	p, s, k := stubRecovery(t, false, 15*time.Second-350*time.Millisecond)
+	m := k.currentMonitor()
+	addZeroSamples(m)
+	deadline := p.started.Add(15 * time.Second)
+	s.list = func(ctx context.Context, name string) (kadm.TopicDetails, error) {
+		end, _ := ctx.Deadline()
+		require.Equal(t, deadline, end)
+		switch len(s.events) {
+		case 1:
+			k.monitor.Store(nil)
+		case 2:
+			k.monitor.Store(m)
+		case 3: // Baseline
+		case 4:
+			m.p2bStats[2].Add(0)
+		default:
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return kadm.TopicDetails{name: fixtureLayout()}, nil
+	}
+	_, err := p.waitGrowth(k, serviceTarget{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	for _, evidence := range []string{"phase=stale ID recovery", "topic=test", "elapsed=", "expected=strict growth", "deadline=" + deadline.String(),
+		"t0=" + p.started.String(), fixtureLayout().ID.String(), "partition=2 leader=3", "changed during read", `UUID="A"`, `UUID="B"`, "installations=[",
+		"baseline=(", "p2bStats:map[0:1 1:1 2:1]", "latest=(", "p2bStats:map[0:1 1:1 2:2]", "last Kafka error=context deadline exceeded"} {
+		require.ErrorContains(t, err, evidence)
+	}
 }

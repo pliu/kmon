@@ -76,6 +76,7 @@ func checkStandaloneMonitor(t *testing.T, topic *fixtureTopic, mirror bool) {
 }
 
 func TestIntegrationMonitorObservation(t *testing.T) {
+	t.Run("growth requires a single complete vector", testGrowthVectors)
 	newMonitor := func(id string, mirror bool) *Monitor {
 		client := &MockKgoClient{}
 		return NewMonitorWithClients(client, "topic", client, id, 3, time.Second, time.Minute, mirror)
@@ -94,6 +95,7 @@ func TestIntegrationMonitorObservation(t *testing.T) {
 		change func(*Monitor)
 		want   string
 	}{
+		{"empty UUID", false, func(m *Monitor) { m.instanceUUID = "" }, "nonempty UUID"},
 		{"wrong mode", false, func(m *Monitor) { m.isMirror = true }, "mirror=false"},
 		{"wrong physical count", true, func(m *Monitor) { m.partitions = 1 }, "3 physical partitions"},
 		{"missing family", false, func(m *Monitor) { m.b2cStats = nil }, "missing b2cStats[0]"},
@@ -164,4 +166,52 @@ func TestIntegrationMonitorObservation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func addZeroSamples(m *Monitor) {
+	for i := range m.producerAckStats {
+		m.producerAckStats[i].Add(0)
+		m.p2bStats[i].Add(0)
+		m.b2cStats[i].Add(0)
+		m.e2eStats[i].Add(0)
+	}
+}
+
+func testGrowthVectors(t *testing.T) {
+	_, _, _, start := stubService(t, false)
+	m := start.monitor
+	snapshot := func(at time.Time) serviceObservation {
+		obs := start
+		obs.at = at
+		var err error
+		obs.stats, err = observeMonitor(m, 3, false)
+		require.NoError(t, err)
+		return obs
+	}
+	addZeroSamples(m)
+	var growth sampleGrowth
+	require.False(t, growth.advanced(snapshot(start.at)))
+	addZeroSamples(m)
+	later := start.at.Add(time.Second)
+	// Different polls each miss a different entry. Their union would pass.
+	for family, counts := range growth.first.stats.counts {
+		for i, n := range counts {
+			require.Equal(t, 1, n)
+			partial := snapshot(later)
+			partial.stats.counts[family][i] = 1
+			require.False(t, growth.advanced(partial), "%s[%d] flat", family, i)
+		}
+	}
+	for _, change := range []func(*serviceObservation){
+		func(o *serviceObservation) { o.monitor = &Monitor{} },
+		func(o *serviceObservation) { o.stats.uuid = "C" },
+		func(o *serviceObservation) { o.id[0]++ },
+		func(o *serviceObservation) { o.destinationID[0]++ },
+		func(o *serviceObservation) { o.at = start.at },
+	} {
+		other := snapshot(later)
+		change(&other)
+		require.False(t, growth.advanced(other))
+	}
+	require.True(t, growth.advanced(snapshot(later)))
 }

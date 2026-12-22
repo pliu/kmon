@@ -5,6 +5,7 @@ package kmon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -97,6 +99,8 @@ func namedLayout(name string, id kadm.TopicID) kadm.TopicDetail {
 }
 
 func TestIntegrationFixture(t *testing.T) {
+	t.Run("prelaunch recording", testServiceEvents)
+	t.Run("fault timing", testFaultTiming)
 	t.Run("automatic request retries disabled", func(t *testing.T) {
 		client, err := newFixtureClient([]string{"broker:9092"})
 		require.NoError(t, err)
@@ -565,4 +569,140 @@ func TestIntegrationFixture(t *testing.T) {
 			require.Equal(t, []string{"delete source", "delete destination", "list destination", "close"}, s.events)
 		})
 	}
+}
+
+func testServiceEvents(t *testing.T) {
+	f, _ := stubFixture(t)
+	tm := &TopicManager{wake: make(chan struct{}, 1)}
+	k := &KMon{rootCtx: f.work, topicManager: tm, beforeMonitorLaunch: f.events.install}
+	t.Cleanup(func() {
+		f.cancel()
+		runPromptly(t, k.monitorWG.Wait)
+	})
+	// Merely recording an observation must never signal the manager.
+	f.events.record(staleIncident{topic: "test", err: kerr.UnknownTopicID})
+	require.Empty(t, tm.wake)
+	require.Nil(t, k.currentMonitor())
+	for n, id := range []string{"A", "B"} {
+		client := newProbeClient()
+		client.fetches <- kgo.Fetches{namedFetch("test", kgo.FetchPartition{Partition: 2, Err: kerr.UnknownTopicID})}
+		poll := time.Now().Add(-time.Second)
+		k.newMonitor = func(_ *config.KMonConfig, partitions int) (*Monitor, error) {
+			m := NewMonitorWithClients(client, "test", client, id, partitions, time.Hour, time.Minute, false)
+			m.clock.warmupTimer = func(time.Duration) *time.Timer { return time.NewTimer(0) }
+			m.clock.now = func() time.Time { return poll }
+			return m, nil
+		}
+		tm.reconcileMu.Lock()
+		k.doneReconcilingCallback(3)
+		m := k.currentMonitor()
+		// The very first poll can report an incident while the guard is held.
+		await(t, tm.wake)
+		tm.reconcileMu.Unlock()
+		h := f.events.snapshot()
+		require.Len(t, h.installations, n+1)
+		require.Same(t, m, h.installations[n].monitor)
+		require.Equal(t, id, h.installations[n].uuid)
+		require.Len(t, h.incidents, n+2)
+		require.Equal(t, staleIncident{id, "test", 2, kerr.UnknownTopicID, poll}, h.incidents[n+1])
+		require.Same(t, m, k.currentMonitor())
+		k.changeDetectedCallback()
+	}
+}
+
+func stubService(t *testing.T, mirror bool) (*integrationFixture, *fixtureStub, *KMon, serviceObservation) {
+	t.Helper()
+	f, s := stubFixture(t)
+	client := &MockKgoClient{}
+	m := NewMonitorWithClients(client, "test", client, "A", 3, time.Second, time.Minute, mirror)
+	var target serviceTarget
+	if mirror {
+		f.addTopic("destination")
+		target.destination = f.topics[1]
+		m.consumerTopic = target.destination.name
+	}
+	s.list = func(_ context.Context, name string) (kadm.TopicDetails, error) {
+		td := namedLayout(name, kadm.TopicID{1})
+		if name == "destination" {
+			td.ID = kadm.TopicID{2}
+			for i, part := range td.Partitions {
+				part.Replicas = []int32{1, 2, 3}
+				td.Partitions[i] = part
+			}
+		}
+		return kadm.TopicDetails{name: td}, nil
+	}
+	k := &KMon{}
+	f.events.install(m)
+	k.monitor.Store(m)
+	p := f.topics[0].phase("startup", time.Second)
+	defer p.cancel()
+	start, err := p.waitService(k.currentMonitor, target)
+	require.NoError(t, err)
+	return f, s, k, start
+}
+
+func testFaultTiming(t *testing.T) {
+	f, _, k, start := stubService(t, false)
+	topic := f.topics[0]
+	now := time.Now()
+	incident := staleIncident{"A", "test", 2, fmt.Errorf("fetch: %w", kerr.UnknownTopicID), now.Add(-10 * time.Second)}
+	f.events.record(incident)
+	fault, err := topic.beginFault(k, start)
+	require.NoError(t, err)
+	require.Equal(t, 1, fault.position)
+	fault.initiated = now.Add(-12 * time.Second)
+	for _, other := range []staleIncident{
+		{"A", "test", 2, kerr.UnknownTopicID, fault.initiated.Add(-time.Nanosecond)},
+		{"B", "test", 2, kerr.UnknownTopicID, incident.observedAt},
+		{"A", "other", 2, kerr.UnknownTopicID, incident.observedAt},
+		{"A", "test", 2, kerr.UnknownTopicOrPartition, incident.observedAt},
+		{"A", "test", 2, kerr.RequestTimedOut, incident.observedAt},
+	} {
+		f.events.record(other)
+		_, found := fault.firstIncident()
+		require.False(t, found)
+	}
+	// Guarded setup finished eight seconds after the first relevant poll.
+	incident.observedAt = now.Add(-8 * time.Second)
+	later := incident
+	later.observedAt = now.Add(-time.Second)
+	f.events.record(later)
+	f.events.record(incident)
+	p, err := fault.waitRecovery()
+	require.NoError(t, err)
+	defer p.cancel()
+	require.Equal(t, incident.observedAt, p.started)
+	deadline, ok := p.ctx.Deadline()
+	require.True(t, ok)
+	require.Equal(t, incident.observedAt.Add(15*time.Second), deadline)
+
+	f.work, f.cancel = context.WithTimeout(f.work, time.Second)
+	t.Cleanup(f.cancel)
+	capped, err := fault.waitRecovery()
+	require.NoError(t, err)
+	defer capped.cancel()
+	workEnd, _ := f.work.Deadline()
+	cappedEnd, _ := capped.ctx.Deadline()
+	require.Equal(t, workEnd, cappedEnd)
+
+	missing, err := topic.beginFault(k, start)
+	require.NoError(t, err)
+	missing.initiated = now.Add(-17 * time.Second)
+	// A first poll after the evidence deadline cannot start a new budget.
+	f.events.record(later)
+	_, err = missing.waitRecovery()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "phase=first stale ID")
+	require.ErrorContains(t, err, "UNKNOWN_TOPIC_ID on test")
+	incident.observedAt = now.Add(-16 * time.Second)
+	f.events.record(incident)
+	_, err = missing.waitRecovery()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "phase=stale ID recovery")
+	require.ErrorContains(t, err, "t0="+incident.observedAt.String())
+
+	k.monitor.Store(nil)
+	_, err = topic.beginFault(k, start)
+	require.ErrorContains(t, err, "before fault")
 }

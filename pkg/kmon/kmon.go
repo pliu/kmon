@@ -10,13 +10,14 @@ import (
 )
 
 type KMon struct {
-	monitor           atomic.Pointer[Monitor]
-	monitorWG         sync.WaitGroup // Wait only after Start returns and callbacks have stopped.
-	topicManager      *TopicManager
-	cfg               *config.KMonConfig
-	rootCtx           context.Context
-	monitorCancelFunc context.CancelFunc
-	newMonitor        func(*config.KMonConfig, int) (*Monitor, error)
+	monitor             atomic.Pointer[Monitor]
+	monitorWG           sync.WaitGroup // Wait only after Start returns and callbacks have stopped.
+	topicManager        *TopicManager
+	cfg                 *config.KMonConfig
+	rootCtx             context.Context
+	monitorCancelFunc   context.CancelFunc
+	newMonitor          func(*config.KMonConfig, int) (*Monitor, error)
+	beforeMonitorLaunch func(*Monitor) // Optional observer set before Start.
 }
 
 func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, error) {
@@ -79,6 +80,9 @@ func (k *KMon) doneReconcilingCallback(numPartitions int) {
 	monitorCtx, monitorCancel := context.WithCancel(k.rootCtx)
 	k.monitorCancelFunc = monitorCancel
 	k.monitorWG.Add(1)
+	if k.beforeMonitorLaunch != nil {
+		k.beforeMonitorLaunch(monitor)
+	}
 	k.monitor.Store(monitor)
 	go func() {
 		defer k.monitorWG.Done()

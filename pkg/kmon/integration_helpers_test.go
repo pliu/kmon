@@ -78,6 +78,7 @@ type integrationFixture struct {
 	seeds  []string
 	topics []*fixtureTopic
 	admin  fixtureAdmin
+	events serviceEvents
 	logf   func(string, ...any)
 
 	owner    string
@@ -258,6 +259,10 @@ type integrationPhase struct {
 	started   time.Time
 	observed  string
 	lastErr   error
+	handoff   string
+	fault     *serviceFault
+	recovery  string
+	growth    sampleGrowth
 }
 
 func (topic *fixtureTopic) phase(name string, budget time.Duration) *integrationPhase {
@@ -265,9 +270,14 @@ func (topic *fixtureTopic) phase(name string, budget time.Duration) *integration
 }
 
 func (topic *fixtureTopic) phaseWithParent(parent context.Context, name string, budget time.Duration) *integrationPhase {
-	ctx, cancel := context.WithTimeout(parent, budget)
+	start := time.Now()
+	return topic.phaseAt(parent, name, start, start.Add(budget))
+}
+
+func (topic *fixtureTopic) phaseAt(parent context.Context, name string, start, deadline time.Time) *integrationPhase {
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	p := &integrationPhase{
-		topic: topic, ctx: ctx, cancel: cancel, name: name, started: time.Now(),
+		topic: topic, ctx: ctx, cancel: cancel, name: name, started: start,
 		observed: "no completed observation",
 	}
 	if topic.last.Topic != "" {
@@ -278,8 +288,19 @@ func (topic *fixtureTopic) phaseWithParent(parent context.Context, name string, 
 
 func (p *integrationPhase) failure(want string, cause error) error {
 	deadline, _ := p.ctx.Deadline()
-	return fmt.Errorf("%s phase=%s topic=%s elapsed=%s deadline=%s expected=%s observed=%s context=%v last Kafka error=%v: %w",
-		p.topic.f.test, p.name, p.topic.name, time.Since(p.started), deadline, want, p.observed, p.ctx.Err(), p.lastErr, cause)
+	details := p.observed
+	if p.handoff != "" {
+		details += " " + p.handoff
+	}
+	if p.recovery != "" {
+		details += " " + p.recovery
+	}
+	if p.growth.first.monitor != nil {
+		details += " " + p.growth.String()
+	}
+	return fmt.Errorf("%s phase=%s topic=%s elapsed=%s deadline=%s expected=%s observed=%s %s context=%v last Kafka error=%v: %w",
+		p.topic.f.test, p.name, p.topic.name, time.Since(p.started), deadline, want, details,
+		p.topic.f.events.snapshot(), p.ctx.Err(), p.lastErr, cause)
 }
 
 func (p *integrationPhase) active() error {
@@ -287,7 +308,13 @@ func (p *integrationPhase) active() error {
 	case <-p.topic.f.returned:
 		return fmt.Errorf("%s returned unexpectedly", p.topic.f.owner)
 	default:
-		return p.ctx.Err()
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		if deadline, ok := p.ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		return nil
 	}
 }
 
@@ -417,7 +444,14 @@ func topicError(td kadm.TopicDetail) error {
 }
 
 func (p *integrationPhase) observeTopic(ctx context.Context) (kadm.TopicDetail, error) {
-	topic := p.topic
+	td, err := p.topic.readTopic(ctx)
+	if err == nil {
+		p.observed = describeTopic(td)
+	}
+	return td, err
+}
+
+func (topic *fixtureTopic) readTopic(ctx context.Context) (kadm.TopicDetail, error) {
 	topics, err := topic.f.admin.ListTopics(ctx, topic.name)
 	if err != nil {
 		return kadm.TopicDetail{}, err
@@ -430,7 +464,6 @@ func (p *integrationPhase) observeTopic(ctx context.Context) (kadm.TopicDetail, 
 		return td, fmt.Errorf("%s: %w", describeTopic(td), err)
 	}
 	topic.last = td
-	p.observed = describeTopic(td)
 	return td, nil
 }
 
@@ -618,57 +651,127 @@ func observeMonitor(m *Monitor, partitions int, mirror bool) (monitorObservation
 }
 
 type serviceObservation struct {
-	id      kadm.TopicID
-	monitor *Monitor
-	stats   monitorObservation
+	id            kadm.TopicID
+	destination   *fixtureTopic
+	destinationID kadm.TopicID
+	monitor       *Monitor
+	stats         monitorObservation
+	installations int
+	at            time.Time
 }
 
 func (o serviceObservation) String() string {
-	return fmt.Sprintf("id=%s monitor=%p UUID=%q", o.id, o.monitor, o.stats.uuid)
+	return fmt.Sprintf("id=%s destinationID=%s monitor=%p UUID=%q installations=%d", o.id, o.destinationID, o.monitor, o.stats.uuid, o.installations)
 }
 
 type serviceTarget struct {
-	samples  bool
-	previous []serviceObservation
+	samples       bool
+	previous      []serviceObservation
+	id            kadm.TopicID // Zero allows any non-excluded, nonzero ID.
+	unchanged     *serviceObservation
+	installations int // Zero leaves ordinary readiness unconstrained.
+
+	// A separate destination selects mirror mode.
+	destination        *fixtureTopic
+	destinationID      kadm.TopicID
+	excludeDestination kadm.TopicID
+	minConsume         int
+}
+
+func (target serviceTarget) String() string {
+	want := fmt.Sprintf("3 ready partitions with one replica, ID=%s previous=%v unchanged=%v installations=%d require all samples=%t",
+		target.id, target.previous, target.unchanged, target.installations, target.samples)
+	if target.destination != nil {
+		want += fmt.Sprintf(" mirror destination=%s 3 partitions with three replicas ID=%s excluded=%s minimum consume=%d",
+			target.destination.name, target.destinationID, target.excludeDestination, target.minConsume)
+	}
+	return want
 }
 
 func (p *integrationPhase) observeService(ctx context.Context, current func() *Monitor, target serviceTarget) (serviceObservation, bool, error) {
 	m := current()
-	td, readErr := p.observeTopic(ctx)
-	stats, structureErr := observeMonitor(m, 3, false)
+	td, readErr := p.topic.readTopic(ctx)
+	mirror := target.destination != nil
+	var dest kadm.TopicDetail
+	if mirror && readErr == nil {
+		dest, readErr = target.destination.readTopic(ctx)
+	}
+	stats, structureErr := observeMonitor(m, 3, mirror)
 	after := current()
-	obs := serviceObservation{id: td.ID, monitor: m, stats: stats}
+	installs := p.topic.f.events.snapshot().installations
+	obs := serviceObservation{id: td.ID, destination: target.destination, destinationID: dest.ID,
+		monitor: m, stats: stats, installations: len(installs), at: time.Now()}
 
 	detail := fmt.Sprintf("monitor=%p %s", m, stats)
 	if m != after {
-		detail += fmt.Sprintf(" changed during read to %p", after)
+		p.handoff = fmt.Sprintf("%s changed during read to %p", detail, after)
 		if after != nil {
-			detail += fmt.Sprintf(" UUID=%q", after.instanceUUID)
+			p.handoff += fmt.Sprintf(" UUID=%q", after.instanceUUID)
 		}
+		detail = p.handoff
+	} else if m == nil && p.handoff == "" {
+		p.handoff = "monitor=nil"
 	}
 	if structureErr != nil {
 		return obs, false, fmt.Errorf("%w (%s), metadata error: %v", structureErr, detail, readErr)
+	}
+	if target.installations > 0 && len(installs) > target.installations {
+		return obs, false, fmt.Errorf("extra monitor installation: %v (metadata error: %v)", installs, readErr)
+	}
+	if readErr == nil {
+		readErr = ctx.Err()
 	}
 	if readErr != nil {
 		return obs, false, fmt.Errorf("%w (%s)", readErr, detail)
 	}
 	// Keep the last complete snapshot even if the final request times out.
+	p.observed = describeTopic(td)
+	if mirror {
+		p.observed += " destination=" + target.destination.name + " " + describeTopic(dest)
+	}
 	p.observed += " " + detail
 	if m == nil || m != after || !topicReady(td, 3, 1) {
 		return obs, false, nil
 	}
+	if target.installations > 0 && (len(installs) != target.installations ||
+		installs[len(installs)-1] != (installation{m, stats.uuid})) {
+		return obs, false, nil
+	}
+	if m.producerTopic != p.topic.name || (mirror && (m.consumerTopic != target.destination.name || !topicReady(dest, 3, 3))) {
+		return obs, false, nil
+	}
+	return obs, target.matches(obs), nil
+}
+
+func (target serviceTarget) matches(obs serviceObservation) bool {
+	if target.id != (kadm.TopicID{}) && obs.id != target.id {
+		return false
+	}
+	if old := target.unchanged; old != nil && (obs.monitor != old.monitor || obs.stats.uuid != old.stats.uuid) {
+		return false
+	}
 	for _, old := range target.previous {
-		if td.ID == old.id || m == old.monitor || stats.uuid == old.stats.uuid {
-			return obs, false, nil
+		if obs.id == old.id || obs.monitor == old.monitor || obs.stats.uuid == old.stats.uuid {
+			return false
 		}
 	}
-	return obs, !target.samples || stats.samplesReady, nil
+	if target.destination != nil {
+		if obs.destinationID == target.excludeDestination ||
+			(target.destinationID != (kadm.TopicID{}) && obs.destinationID != target.destinationID) {
+			return false
+		}
+		for _, family := range []string{"p2bStats", "b2cStats", "e2eStats"} {
+			if obs.stats.counts[family][0] < target.minConsume {
+				return false
+			}
+		}
+	}
+	return !target.samples || obs.stats.samplesReady
 }
 
 func (p *integrationPhase) waitService(current func() *Monitor, target serviceTarget) (serviceObservation, error) {
 	var result serviceObservation
-	want := fmt.Sprintf("3 ready partitions with one replica, fresh topic ID, normal monitor with fresh pointer and UUID, previous=%v require all samples=%t", target.previous, target.samples)
-	err := p.read(want, func(ctx context.Context) (bool, error) {
+	err := p.read(target.String(), func(ctx context.Context) (bool, error) {
 		obs, ready, err := p.observeService(ctx, current, target)
 		if ready {
 			result = obs
