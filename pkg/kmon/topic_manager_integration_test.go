@@ -13,33 +13,33 @@ import (
 
 func TestTopicManagerMaybeReconcileTopicNoTopic(t *testing.T) {
 	t.Parallel()
-	f := newIntegrationFixture(t, "missing")
-	checkDirectReconciliation(t, f)
+	topic := newIntegrationFixture(t, "missing").topics[0]
+	checkDirectReconciliation(t, topic)
 }
 
 func TestTopicManagerMaybeReconcileTopicIncorrectTopic(t *testing.T) {
 	t.Parallel()
-	f := newIntegrationFixture(t, "incorrect")
-	require.NoError(t, f.createInitial(1, 1))
-	checkDirectReconciliation(t, f)
+	topic := newIntegrationFixture(t, "incorrect").topics[0]
+	require.NoError(t, topic.createInitial(1, 1))
+	checkDirectReconciliation(t, topic)
 }
 
-func checkDirectReconciliation(t *testing.T, f *integrationFixture) {
+func checkDirectReconciliation(t *testing.T, topic *fixtureTopic) {
 	t.Helper()
-	tm, err := NewTopicManagerFromConfig(f.config())
+	tm, err := NewTopicManagerFromConfig(topic.config())
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		f.cancel()
+	topic.f.onClose("direct manager admin", func() error {
 		tm.admClient.Close()
+		return nil
 	})
 	tm.changeDetectedCallback = func() {}
 	tm.doneReconcilingCallback = func(int) {}
 
-	before := f.last
-	p := f.phase(f.work, "direct reconciliation", 12*time.Second)
+	before := topic.last
+	p := topic.phase("direct reconciliation", 12*time.Second)
 	defer p.cancel()
-	t.Logf("%s before reconciliation: %s", f.topic, p.observed)
-	f.owned = true
+	t.Logf("%s before reconciliation: %s", topic.name, p.observed)
+	topic.owned = true
 	if err := tm.maybeReconcileTopic(p.ctx); err != nil {
 		p.lastErr = err
 		require.NoError(t, p.failure("successful reconciliation", err))
@@ -55,5 +55,5 @@ func checkDirectReconciliation(t *testing.T, f *integrationFixture) {
 		return count == 3, nil
 	})
 	require.NoError(t, err)
-	t.Logf("%s after reconciliation: %s", f.topic, p.observed)
+	t.Logf("%s after reconciliation: %s", topic.name, p.observed)
 }

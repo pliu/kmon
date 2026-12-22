@@ -64,36 +64,49 @@ type fixtureAdmin interface {
 	Close()
 }
 
+type fixtureTopic struct {
+	f     *integrationFixture
+	name  string
+	owned bool
+	last  kadm.TopicDetail
+}
+
 type integrationFixture struct {
 	test   string
 	work   context.Context
 	cancel context.CancelFunc
 	seeds  []string
-	topic  string
+	topics []*fixtureTopic
 	admin  fixtureAdmin
-	owned  bool
-	last   kadm.TopicDetail
+	logf   func(string, ...any)
 
 	owner    string
 	returned chan struct{}
-	done     chan struct{}
 	stage    string
+	workers  []*fixtureWorker
+	closes   []fixtureClose
 }
 
-func newIntegrationFixture(t *testing.T, name string) *integrationFixture {
+func (f *integrationFixture) addTopic(name string) {
+	f.topics = append(f.topics, &fixtureTopic{f: f, name: name})
+}
+
+func newIntegrationFixture(t *testing.T, tokens ...string) *integrationFixture {
 	t.Helper()
 	seeds, err := integrationBrokers(os.LookupEnv("KMON_TEST_BROKERS"))
 	require.NoError(t, err)
-	f := &integrationFixture{test: t.Name(), seeds: seeds, topic: integrationTopic(name)}
-	t.Logf("topic=%s", f.topic)
+	f := &integrationFixture{test: t.Name(), seeds: seeds, logf: t.Logf}
 	f.work, f.cancel = context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(func() {
-		if err := f.shutdown(10 * time.Second); err != nil {
-			t.Errorf("cleanup %s: %v", f.topic, err)
-		} else if f.owned {
-			t.Logf("cleanup confirmed absence of %s", f.topic)
+		if err := f.shutdown(10*time.Second, 10*time.Second); err != nil {
+			t.Errorf("cleanup: %v", err)
 		}
 	})
+	for _, token := range tokens {
+		name := integrationTopic(token)
+		f.addTopic(name)
+		t.Logf("topic=%s", name)
+	}
 	client, err := newFixtureClient(f.seeds)
 	require.NoError(t, err)
 	f.admin = kadm.NewClient(client)
@@ -107,94 +120,172 @@ func newFixtureClient(seeds []string) (*kgo.Client, error) {
 	return kgo.NewClient(kgo.SeedBrokers(seeds...), kgo.RequestRetries(0))
 }
 
-func (f *integrationFixture) config() *config.KMonConfig {
+func (topic *fixtureTopic) config() *config.KMonConfig {
 	return &config.KMonConfig{
-		ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: f.seeds},
-		ProducerMonitoringTopic: f.topic,
+		ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: topic.f.seeds},
+		ProducerMonitoringTopic: topic.name,
 	}
+}
+
+type fixtureWorker struct {
+	name string
+	done chan struct{}
+	err  error // read only after done closes
+}
+
+type fixtureClose struct {
+	name  string
+	close func() error
+}
+
+// Register workers and client closes on the test goroutine as resources
+// are acquired. Workers use the case work context and return errors here.
+func (f *integrationFixture) run(name string, work func() error) *fixtureWorker {
+	w := &fixtureWorker{name: name, done: make(chan struct{})}
+	f.workers = append(f.workers, w)
+	go func() {
+		w.err = work()
+		close(w.done)
+	}()
+	return w
+}
+
+func (f *integrationFixture) onClose(name string, closeClient func() error) {
+	f.closes = append(f.closes, fixtureClose{name, closeClient})
 }
 
 func (f *integrationFixture) start(owner string, start func(), join func()) {
 	f.owner = owner
 	f.returned = make(chan struct{})
-	f.done = make(chan struct{})
-	go func() {
+	f.run(owner, func() error {
 		start()
 		close(f.returned)
 		if join != nil {
 			join()
 		}
-		close(f.done)
-	}()
+		return nil
+	})
 }
 
-func (f *integrationFixture) shutdown(joinBudget time.Duration) error {
-	if f.admin != nil {
-		defer f.admin.Close()
-	}
-	var early error
+func (f *integrationFixture) stopAndJoin(budget time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	var errs []error
 	select {
 	case <-f.returned:
-		early = fmt.Errorf("%s returned before shutdown after %s (work=%v)", f.owner, f.stage, f.work.Err())
+		errs = append(errs, fmt.Errorf("%s returned before shutdown after %s (work=%v)", f.owner, f.stage, f.work.Err()))
 	default:
 	}
 	f.cancel()
-	if f.done != nil {
-		timer := time.NewTimer(joinBudget)
-		defer timer.Stop()
+	// Start every close before waiting. A blocked reader may need its
+	// client closed, and a blocked close must not prevent other closes.
+	for _, c := range f.closes {
+		f.run(c.name, c.close)
+	}
+	var pending []string
+	for _, w := range f.workers {
 		select {
-		case <-f.done:
-			f.returned = nil
-		case <-timer.C:
-			return fmt.Errorf("%s may still be running after %s, skipping delete of %s", f.owner, f.stage, f.topic)
+		case <-w.done:
+		case <-ctx.Done():
+			// Still collect errors from other workers that already finished.
+			select {
+			case <-w.done:
+			default:
+				pending = append(pending, w.name)
+				continue
+			}
+		}
+		if w.err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", w.name, w.err))
 		}
 	}
-	if !f.owned {
-		return early
+	return pending, errors.Join(errs...)
+}
+
+func (f *integrationFixture) shutdown(joinBudget, cleanupBudget time.Duration) error {
+	if f.admin != nil {
+		defer f.admin.Close()
 	}
-	p := f.phase(context.Background(), "cleanup", 10*time.Second)
+	pending, err := f.stopAndJoin(joinBudget)
+	var owned []*fixtureTopic
+	for _, topic := range f.topics {
+		if topic.owned {
+			owned = append(owned, topic)
+		}
+	}
+	if len(pending) != 0 {
+		var names []string
+		for _, topic := range owned {
+			names = append(names, topic.name)
+		}
+		return errors.Join(err, fmt.Errorf("%v may still be running after %s, skipping delete of %v: %w", pending, f.stage, names, context.DeadlineExceeded))
+	}
+	f.returned = nil
+	// SetTimeoutMillis is shared. Finish each name's requests before
+	// changing it, dividing the remaining time among the remaining names.
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupBudget)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	for i, topic := range owned {
+		share := time.Until(deadline) / time.Duration(len(owned)-i)
+		if cleanupErr := topic.cleanup(ctx, share); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		} else {
+			f.logf("cleanup confirmed absence of %s", topic.name)
+		}
+	}
+	return err
+}
+
+func (topic *fixtureTopic) cleanup(parent context.Context, budget time.Duration) error {
+	p := topic.phaseWithParent(parent, "cleanup", budget)
 	defer p.cancel()
 	if err := p.delete(true); err != nil {
-		return errors.Join(early, err)
+		return err
 	}
-	err := p.waitTopic("confirmed absence", func(td kadm.TopicDetail) (bool, error) {
+	return p.waitTopic("confirmed absence", func(td kadm.TopicDetail) (bool, error) {
 		return errors.Is(td.Err, kerr.UnknownTopicOrPartition), nil
 	})
-	return errors.Join(early, err)
 }
 
 // One deadline covers all operations in a phase, including Kafka request time.
 type integrationPhase struct {
-	f        *integrationFixture
-	ctx      context.Context
-	cancel   context.CancelFunc
-	name     string
-	started  time.Time
-	observed string
-	lastErr  error
+	topic     *fixtureTopic
+	deletedID kadm.TopicID
+	ctx       context.Context
+	cancel    context.CancelFunc
+	name      string
+	started   time.Time
+	observed  string
+	lastErr   error
 }
 
-func (f *integrationFixture) phase(parent context.Context, name string, budget time.Duration) *integrationPhase {
+func (topic *fixtureTopic) phase(name string, budget time.Duration) *integrationPhase {
+	return topic.phaseWithParent(topic.f.work, name, budget)
+}
+
+func (topic *fixtureTopic) phaseWithParent(parent context.Context, name string, budget time.Duration) *integrationPhase {
 	ctx, cancel := context.WithTimeout(parent, budget)
 	p := &integrationPhase{
-		f: f, ctx: ctx, cancel: cancel, name: name, started: time.Now(),
+		topic: topic, ctx: ctx, cancel: cancel, name: name, started: time.Now(),
 		observed: "no completed observation",
 	}
-	if f.last.Topic != "" {
-		p.observed = describeTopic(f.last)
+	if topic.last.Topic != "" {
+		p.observed = describeTopic(topic.last)
 	}
 	return p
 }
 
 func (p *integrationPhase) failure(want string, cause error) error {
-	return fmt.Errorf("%s phase=%s topic=%s elapsed=%s expected=%s observed=%s context=%v last Kafka error=%v: %w",
-		p.f.test, p.name, p.f.topic, time.Since(p.started), want, p.observed, p.ctx.Err(), p.lastErr, cause)
+	deadline, _ := p.ctx.Deadline()
+	return fmt.Errorf("%s phase=%s topic=%s elapsed=%s deadline=%s expected=%s observed=%s context=%v last Kafka error=%v: %w",
+		p.topic.f.test, p.name, p.topic.name, time.Since(p.started), deadline, want, p.observed, p.ctx.Err(), p.lastErr, cause)
 }
 
 func (p *integrationPhase) active() error {
 	select {
-	case <-p.f.returned:
-		return fmt.Errorf("%s returned unexpectedly", p.f.owner)
+	case <-p.topic.f.returned:
+		return fmt.Errorf("%s returned unexpectedly", p.topic.f.owner)
 	default:
 		return p.ctx.Err()
 	}
@@ -217,12 +308,12 @@ func (p *integrationPhase) poll(want string, check func() (bool, error)) error {
 			return p.failure(want, err)
 		}
 		if ok {
-			p.f.stage = p.name + " " + want
+			p.topic.f.stage = p.name + " " + want
 			return nil
 		}
 		select {
 		case <-p.ctx.Done():
-		case <-p.f.returned:
+		case <-p.topic.f.returned:
 		case <-ticker.C:
 		}
 	}
@@ -251,7 +342,10 @@ func (p *integrationPhase) read(want string, check func(context.Context) (bool, 
 }
 
 func (f *integrationFixture) reserve() error {
-	p := f.phase(f.work, "setup", 5*time.Second)
+	if len(f.topics) == 0 {
+		return errors.New("no topics to reserve")
+	}
+	p := f.topics[0].phase("setup", 5*time.Second)
 	defer p.cancel()
 	err := p.read("three distinct brokers and a controller", func(ctx context.Context) (bool, error) {
 		md, err := f.admin.BrokerMetadata(ctx)
@@ -271,12 +365,21 @@ func (f *integrationFixture) reserve() error {
 	if err != nil {
 		return err
 	}
-	return p.waitTopic("initial absence", func(td kadm.TopicDetail) (bool, error) {
-		if !errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
-			return false, errors.New("topic collision")
+	for _, topic := range f.topics {
+		// All names share the original setup deadline.
+		check := topic.phaseWithParent(p.ctx, "setup", 5*time.Second)
+		err := check.waitTopic("initial absence", func(td kadm.TopicDetail) (bool, error) {
+			if !errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
+				return false, errors.New("topic collision")
+			}
+			return true, nil
+		})
+		check.cancel()
+		if err != nil {
+			return err
 		}
-		return true, nil
-	})
+	}
+	return nil
 }
 
 func describeTopic(td kadm.TopicDetail) string {
@@ -292,6 +395,9 @@ func describeTopic(td kadm.TopicDetail) string {
 }
 
 func topicError(td kadm.TopicDetail) error {
+	if errors.Is(td.Err, kerr.UnknownTopicOrPartition) && td.ID != (kadm.TopicID{}) {
+		return fmt.Errorf("malformed absence with ID %s", td.ID)
+	}
 	if td.Err != nil && !errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
 		return td.Err
 	}
@@ -311,19 +417,19 @@ func topicError(td kadm.TopicDetail) error {
 }
 
 func (p *integrationPhase) observeTopic(ctx context.Context) (kadm.TopicDetail, error) {
-	f := p.f
-	topics, err := f.admin.ListTopics(ctx, f.topic)
+	topic := p.topic
+	topics, err := topic.f.admin.ListTopics(ctx, topic.name)
 	if err != nil {
 		return kadm.TopicDetail{}, err
 	}
-	td, ok := topics[f.topic]
-	if !ok || td.Topic != f.topic || len(topics) != 1 {
+	td, ok := topics[topic.name]
+	if !ok || td.Topic != topic.name || len(topics) != 1 {
 		return kadm.TopicDetail{}, fmt.Errorf("malformed topic response: %+v", topics)
 	}
 	if err := topicError(td); err != nil {
 		return td, fmt.Errorf("%s: %w", describeTopic(td), err)
 	}
-	f.last = td
+	topic.last = td
 	p.observed = describeTopic(td)
 	return td, nil
 }
@@ -360,35 +466,82 @@ func (p *integrationPhase) ready(partitions, replicas int, previous kadm.TopicID
 
 func (p *integrationPhase) setWriteTimeout() {
 	deadline, _ := p.ctx.Deadline()
-	p.f.admin.SetTimeoutMillis(max(1, int32(time.Until(deadline).Milliseconds())))
+	p.topic.f.admin.SetTimeoutMillis(max(1, int32(time.Until(deadline).Milliseconds())))
+}
+
+// kadm returns the named per-topic error as the call error too. Only a
+// matching response can establish a definite collision or absence.
+func mutationResult(name, received string, result, request error) error {
+	if request != nil && !errors.Is(result, request) {
+		return fmt.Errorf("request failed: %w", request)
+	}
+	if received != name {
+		return fmt.Errorf("malformed mutation response for %q, got %q", name, received)
+	}
+	return result
 }
 
 func (p *integrationPhase) delete(cleanup bool) error {
 	return p.poll("successful delete", func() (bool, error) {
+		topic := p.topic
+		if !topic.owned {
+			return false, errors.New("cannot delete unowned topic")
+		}
 		p.setWriteTimeout()
-		_, err := p.f.admin.DeleteTopic(p.ctx, p.f.topic)
-		if cleanup && errors.Is(err, kerr.UnknownTopicOrPartition) {
+		resp, err := topic.f.admin.DeleteTopic(p.ctx, topic.name)
+		err = mutationResult(topic.name, resp.Topic, resp.Err, err)
+		if cleanup && err == kerr.UnknownTopicOrPartition {
 			return true, nil
+		}
+		if err == nil && !cleanup {
+			p.deletedID = topic.last.ID
 		}
 		p.lastErr = err
 		return err == nil, err
 	})
 }
 
-func (f *integrationFixture) createInitial(partitions, replicas int) error {
-	p := f.phase(f.work, "initial create", 8*time.Second)
-	defer p.cancel()
-	err := p.poll("successful create", func() (bool, error) {
-		p.setWriteTimeout()
-		f.owned = true
-		_, err := f.admin.CreateTopic(p.ctx, int32(partitions), int16(replicas), nil, f.topic)
-		if errors.Is(err, kerr.TopicAlreadyExists) {
-			f.owned = false
+func (p *integrationPhase) create(partitions, replicas int, configs map[string]*string, initial bool) error {
+	topic := p.topic
+	want := fmt.Sprintf("create %d partitions with %d replicas", partitions, replicas)
+	return p.poll(want, func() (bool, error) {
+		if initial && topic.owned {
+			return false, errors.New("initial create on owned topic")
 		}
+		if !initial && !topic.owned {
+			return false, errors.New("recreation on unowned topic")
+		}
+		p.setWriteTimeout()
+		topic.owned = true
+		resp, err := topic.f.admin.CreateTopic(p.ctx, int32(partitions), int16(replicas), configs, topic.name)
+		err = mutationResult(topic.name, resp.Topic, resp.Err, err)
 		p.lastErr = err
+		if err == kerr.TopicAlreadyExists {
+			if initial {
+				topic.owned = false
+			} else if p.deletedID != (kadm.TopicID{}) {
+				// Only retry while the old topic is disappearing. A different
+				// visible ID is a competing creation, even for an owned name.
+				err := p.waitTopic("deletion propagation", func(td kadm.TopicDetail) (bool, error) {
+					if td.ID == p.deletedID || errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
+						return true, nil
+					}
+					return false, kerr.TopicAlreadyExists
+				})
+				return false, err
+			}
+		}
+		if err == nil {
+			p.deletedID = kadm.TopicID{}
+		}
 		return err == nil, err
 	})
-	if err != nil {
+}
+
+func (topic *fixtureTopic) createInitial(partitions, replicas int) error {
+	p := topic.phase("initial create", 8*time.Second)
+	defer p.cancel()
+	if err := p.create(partitions, replicas, nil, true); err != nil {
 		return err
 	}
 	return p.ready(partitions, replicas, kadm.TopicID{})
@@ -549,13 +702,5 @@ func (p *integrationPhase) withFaultGuard(mu *sync.Mutex, fault func() error) er
 
 func (p *integrationPhase) createFourPartitions() error {
 	configs := map[string]*string{"min.insync.replicas": kadm.StringPtr("1")}
-	return p.poll("create four partitions", func() (bool, error) {
-		p.setWriteTimeout()
-		_, err := p.f.admin.CreateTopic(p.ctx, 4, 1, configs, p.f.topic)
-		p.lastErr = err
-		if errors.Is(err, kerr.TopicAlreadyExists) {
-			return false, nil
-		}
-		return err == nil, err
-	})
+	return p.create(4, 1, configs, false)
 }

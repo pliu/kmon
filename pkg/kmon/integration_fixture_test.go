@@ -20,9 +20,12 @@ import (
 
 type fixtureStub struct {
 	events               []string
-	list                 func(context.Context) (kadm.TopicDetails, error)
+	list                 func(context.Context, string) (kadm.TopicDetails, error)
 	createErr, deleteErr error
-	onDelete             func(context.Context)
+	createRequestErr     error
+	onDelete             func(context.Context, string)
+	onCreate             func(context.Context, string)
+	timeout              int32
 }
 
 func (s *fixtureStub) BrokerMetadata(context.Context) (kadm.Metadata, error) {
@@ -31,43 +34,64 @@ func (s *fixtureStub) BrokerMetadata(context.Context) (kadm.Metadata, error) {
 
 func (s *fixtureStub) ListTopics(ctx context.Context, names ...string) (kadm.TopicDetails, error) {
 	s.events = append(s.events, "list "+strings.Join(names, ","))
-	if s.list != nil {
-		return s.list(ctx)
+	if len(names) != 1 {
+		return nil, errors.New("expected one exact topic")
 	}
-	return kadm.TopicDetails{"test": {Topic: "test", Err: kerr.UnknownTopicOrPartition}}, nil
+	name := names[0]
+	if s.list != nil {
+		return s.list(ctx, name)
+	}
+	return kadm.TopicDetails{name: {Topic: name, Err: kerr.UnknownTopicOrPartition}}, nil
 }
 
-func (s *fixtureStub) CreateTopic(_ context.Context, _ int32, _ int16, _ map[string]*string, name string) (kadm.CreateTopicResponse, error) {
+func (s *fixtureStub) CreateTopic(ctx context.Context, _ int32, _ int16, _ map[string]*string, name string) (kadm.CreateTopicResponse, error) {
 	s.events = append(s.events, "create "+name)
-	return kadm.CreateTopicResponse{}, s.createErr
+	if s.onCreate != nil {
+		s.onCreate(ctx, name)
+	}
+	if s.createRequestErr != nil {
+		return kadm.CreateTopicResponse{}, s.createRequestErr
+	}
+	return kadm.CreateTopicResponse{Topic: name, Err: s.createErr}, s.createErr
 }
 
 func (s *fixtureStub) DeleteTopic(ctx context.Context, name string) (kadm.DeleteTopicResponse, error) {
 	s.events = append(s.events, "delete "+name)
 	if s.onDelete != nil {
-		s.onDelete(ctx)
+		s.onDelete(ctx, name)
 	}
-	return kadm.DeleteTopicResponse{}, s.deleteErr
+	return kadm.DeleteTopicResponse{Topic: name, Err: s.deleteErr}, s.deleteErr
 }
 
-func (*fixtureStub) SetTimeoutMillis(int32) {}
-func (s *fixtureStub) Close()               { s.events = append(s.events, "close") }
+func (s *fixtureStub) SetTimeoutMillis(ms int32) { s.timeout = ms }
+func (s *fixtureStub) Close()                    { s.events = append(s.events, "close") }
 
-func stubFixture(t *testing.T) (*integrationFixture, *fixtureStub) {
+func stubFixture(t *testing.T, names ...string) (*integrationFixture, *fixtureStub) {
 	t.Helper()
 	s := &fixtureStub{}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	return &integrationFixture{test: t.Name(), topic: "test", work: ctx, cancel: cancel, admin: s}, s
+	f := &integrationFixture{test: t.Name(), work: ctx, cancel: cancel, admin: s, logf: t.Logf}
+	if len(names) == 0 {
+		names = []string{"test"}
+	}
+	for _, name := range names {
+		f.addTopic(name)
+	}
+	return f, s
 }
 
 func fixtureLayout() kadm.TopicDetail {
+	return namedLayout("test", kadm.TopicID{42})
+}
+
+func namedLayout(name string, id kadm.TopicID) kadm.TopicDetail {
 	return kadm.TopicDetail{
-		Topic: "test", ID: kadm.TopicID{42},
+		Topic: name, ID: id,
 		Partitions: kadm.PartitionDetails{
-			0: {Topic: "test", Partition: 0, Leader: 1, Replicas: []int32{1}},
-			1: {Topic: "test", Partition: 1, Leader: 2, Replicas: []int32{2}},
-			2: {Topic: "test", Partition: 2, Leader: 3, Replicas: []int32{3}},
+			0: {Topic: name, Partition: 0, Leader: 1, Replicas: []int32{1}},
+			1: {Topic: name, Partition: 1, Leader: 2, Replicas: []int32{2}},
+			2: {Topic: name, Partition: 2, Leader: 3, Replicas: []int32{3}},
 		},
 	}
 }
@@ -78,16 +102,17 @@ func TestIntegrationFixture(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(client.Close)
 		require.Equal(t, int64(0), client.OptValue(kgo.RequestRetries))
+		require.Equal(t, false, client.OptValue(kgo.AllowAutoTopicCreation))
 	})
 	t.Run("transient metadata connection errors", func(t *testing.T) {
 		f, s := stubFixture(t)
-		s.list = func(context.Context) (kadm.TopicDetails, error) {
+		s.list = func(context.Context, string) (kadm.TopicDetails, error) {
 			if len(s.events) == 1 {
 				return nil, os.NewSyscallError("read", syscall.ECONNRESET)
 			}
 			return kadm.TopicDetails{"test": fixtureLayout()}, nil
 		}
-		p := f.phase(f.work, "metadata", time.Second)
+		p := f.topics[0].phase("metadata", time.Second)
 		defer p.cancel()
 		require.NoError(t, p.ready(3, 1, kadm.TopicID{}))
 		require.Len(t, s.events, 2)
@@ -106,7 +131,7 @@ func TestIntegrationFixture(t *testing.T) {
 	})
 	t.Run("unique per invocation", func(t *testing.T) {
 		seen := map[string]bool{}
-		for _, name := range []string{"service", "normal", "mirror", "missing", "incorrect"} {
+		for _, name := range []string{"service", "normal", "mirror", "missing", "incorrect", "deletion", "replacement", "source", "destination"} {
 			for range 2 {
 				topic := integrationTopic(name)
 				id, ok := strings.CutPrefix(topic, "kmon-it-"+name+"-")
@@ -120,14 +145,14 @@ func TestIntegrationFixture(t *testing.T) {
 	t.Run("only named absence", func(t *testing.T) {
 		f, s := stubFixture(t)
 		require.NoError(t, f.reserve())
-		require.ErrorIs(t, f.last.Err, kerr.UnknownTopicOrPartition)
-		require.False(t, f.owned)
-		require.NoError(t, f.shutdown(time.Second))
+		require.ErrorIs(t, f.topics[0].last.Err, kerr.UnknownTopicOrPartition)
+		require.False(t, f.topics[0].owned)
+		require.NoError(t, f.shutdown(time.Second, time.Second))
 		require.Equal(t, []string{"list test", "close"}, s.events)
 	})
 	t.Run("request and partition errors do not prove absence", func(t *testing.T) {
 		f, s := stubFixture(t)
-		s.list = func(context.Context) (kadm.TopicDetails, error) {
+		s.list = func(context.Context, string) (kadm.TopicDetails, error) {
 			switch len(s.events) {
 			case 1:
 				return nil, kerr.UnknownTopicOrPartition
@@ -149,6 +174,8 @@ func TestIntegrationFixture(t *testing.T) {
 		want  string
 	}{
 		{"missing response", nil, nil, "malformed"},
+		{"contradictory absence", kadm.TopicDetails{"test": {Topic: "test", ID: kadm.TopicID{1}, Err: kerr.UnknownTopicOrPartition}}, nil, "malformed"},
+		{"wrong detail name", kadm.TopicDetails{"test": {Topic: "other", Err: kerr.UnknownTopicOrPartition}}, nil, "malformed"},
 		{"wrong name", kadm.TopicDetails{"other": {Topic: "other", Err: kerr.UnknownTopicOrPartition}}, nil, "malformed"},
 		{"request error", nil, kerr.ClusterAuthorizationFailed, "CLUSTER_AUTHORIZATION_FAILED"},
 		{"topic error", kadm.TopicDetails{"test": {Topic: "test", Err: kerr.TopicAuthorizationFailed}}, nil, "TOPIC_AUTHORIZATION_FAILED"},
@@ -160,10 +187,10 @@ func TestIntegrationFixture(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, s := stubFixture(t)
-			s.list = func(context.Context) (kadm.TopicDetails, error) { return tc.reply, tc.err }
+			s.list = func(context.Context, string) (kadm.TopicDetails, error) { return tc.reply, tc.err }
 			require.ErrorContains(t, f.reserve(), tc.want)
-			require.False(t, f.owned)
-			require.NoError(t, f.shutdown(time.Second))
+			require.False(t, f.topics[0].owned)
+			require.NoError(t, f.shutdown(time.Second, time.Second))
 			require.Equal(t, []string{"list test", "close"}, s.events)
 		})
 	}
@@ -186,12 +213,12 @@ func TestIntegrationFixture(t *testing.T) {
 	})
 	t.Run("retry reads and stale ID", func(t *testing.T) {
 		f, s := stubFixture(t)
-		p := f.phase(f.work, "retry", 5*time.Second)
+		p := f.topics[0].phase("retry", 5*time.Second)
 		defer p.cancel()
 		td := fixtureLayout()
 		old := td.ID
 		var last context.Context
-		s.list = func(ctx context.Context) (kadm.TopicDetails, error) {
+		s.list = func(ctx context.Context, _ string) (kadm.TopicDetails, error) {
 			deadline, ok := ctx.Deadline()
 			require.True(t, ok)
 			require.LessOrEqual(t, time.Until(deadline), 2*time.Second)
@@ -223,7 +250,7 @@ func TestIntegrationFixture(t *testing.T) {
 	})
 	t.Run("cancellation during successful read", func(t *testing.T) {
 		f, s := stubFixture(t)
-		s.list = func(context.Context) (kadm.TopicDetails, error) {
+		s.list = func(context.Context, string) (kadm.TopicDetails, error) {
 			f.cancel()
 			return kadm.TopicDetails{"test": {Topic: "test", Err: kerr.UnknownTopicOrPartition}}, nil
 		}
@@ -232,10 +259,10 @@ func TestIntegrationFixture(t *testing.T) {
 	})
 	t.Run("last observation survives timeout", func(t *testing.T) {
 		f, s := stubFixture(t)
-		p := f.phase(f.work, "replacement", 250*time.Millisecond)
+		p := f.topics[0].phase("replacement", 250*time.Millisecond)
 		defer p.cancel()
 		td := fixtureLayout()
-		s.list = func(ctx context.Context) (kadm.TopicDetails, error) {
+		s.list = func(ctx context.Context, _ string) (kadm.TopicDetails, error) {
 			if len(s.events) == 1 {
 				return kadm.TopicDetails{"test": td}, nil
 			}
@@ -251,62 +278,291 @@ func TestIntegrationFixture(t *testing.T) {
 	t.Run("initial create collision", func(t *testing.T) {
 		f, s := stubFixture(t)
 		s.createErr = kerr.TopicAlreadyExists
-		require.ErrorIs(t, f.createInitial(1, 1), s.createErr)
-		require.False(t, f.owned)
-		require.NoError(t, f.shutdown(time.Second))
+		require.ErrorIs(t, f.topics[0].createInitial(1, 1), s.createErr)
+		require.False(t, f.topics[0].owned)
+		require.NoError(t, f.shutdown(time.Second, time.Second))
 		require.Equal(t, []string{"create test", "close"}, s.events)
 	})
 	t.Run("ambiguous create", func(t *testing.T) {
 		f, s := stubFixture(t)
 		s.createErr = context.DeadlineExceeded
 		s.deleteErr = kerr.UnknownTopicOrPartition
-		require.ErrorIs(t, f.createInitial(1, 1), s.createErr)
-		require.True(t, f.owned)
-		require.NoError(t, f.shutdown(time.Second))
+		require.ErrorIs(t, f.topics[0].createInitial(1, 1), s.createErr)
+		require.True(t, f.topics[0].owned)
+		require.NoError(t, f.shutdown(time.Second, time.Second))
 		require.Equal(t, []string{"create test", "delete test", "list test", "close"}, s.events)
 	})
 	t.Run("intentional delete must succeed", func(t *testing.T) {
 		f, s := stubFixture(t)
-		f.owned = true
+		f.topics[0].owned = true
 		s.deleteErr = kerr.UnknownTopicOrPartition
-		p := f.phase(f.work, "delete", time.Second)
+		p := f.topics[0].phase("delete", time.Second)
 		defer p.cancel()
 		require.ErrorIs(t, p.delete(false), kerr.UnknownTopicOrPartition)
 		require.Equal(t, []string{"delete test"}, s.events)
 	})
 	t.Run("cancel join delete confirm close", func(t *testing.T) {
 		f, s := stubFixture(t)
-		f.owned = true
+		f.topics[0].owned = true
 		f.start("owner", func() { <-f.work.Done() }, func() { s.events = append(s.events, "join") })
-		s.onDelete = func(ctx context.Context) {
+		s.onDelete = func(ctx context.Context, _ string) {
 			require.ErrorIs(t, f.work.Err(), context.Canceled)
 			require.NoError(t, ctx.Err())
 			_, ok := ctx.Deadline()
 			require.True(t, ok)
 		}
-		require.NoError(t, f.shutdown(time.Second))
+		require.NoError(t, f.shutdown(time.Second, time.Second))
 		require.Equal(t, []string{"join", "delete test", "list test", "close"}, s.events)
 	})
 	t.Run("failed join protects topic", func(t *testing.T) {
 		f, s := stubFixture(t)
-		f.owned = true
+		f.topics[0].owned = true
 		f.stage = "created"
-		f.owner = "live manager"
-		f.done = make(chan struct{})
-		err := f.shutdown(0)
+		f.workers = []*fixtureWorker{{name: "live manager", done: make(chan struct{})}}
+		err := f.shutdown(0, time.Second)
 		require.ErrorContains(t, err, "live manager")
 		require.ErrorContains(t, err, "created")
 		require.Equal(t, []string{"close"}, s.events)
 	})
 	t.Run("early exit and cleanup error", func(t *testing.T) {
 		f, s := stubFixture(t)
-		f.owned = true
+		f.topics[0].owned = true
 		s.deleteErr = errors.New("delete failed")
 		f.start("monitor", func() {}, nil)
-		<-f.done
-		err := f.shutdown(time.Second)
+		<-f.returned
+		err := f.shutdown(time.Second, time.Second)
 		require.ErrorContains(t, err, "monitor returned")
 		require.ErrorIs(t, err, s.deleteErr)
 		require.Equal(t, []string{"delete test", "close"}, s.events)
 	})
+	t.Run("independent named observations and diagnostics", func(t *testing.T) {
+		f, s := stubFixture(t, "source", "destination")
+		require.NoError(t, f.reserve())
+		require.Equal(t, []string{"list source", "list destination"}, s.events)
+		source, destination := f.topics[0], f.topics[1]
+		for _, topic := range f.topics {
+			require.ErrorIs(t, topic.last.Err, kerr.UnknownTopicOrPartition)
+			require.Equal(t, topic.name, topic.last.Topic)
+			require.False(t, topic.owned)
+		}
+
+		ids := map[string]kadm.TopicID{"source": {1}, "destination": {2}}
+		s.list = func(_ context.Context, name string) (kadm.TopicDetails, error) {
+			return kadm.TopicDetails{name: namedLayout(name, ids[name])}, nil
+		}
+		for _, topic := range []*fixtureTopic{destination, source, destination} {
+			p := topic.phase("observe", time.Second)
+			require.NoError(t, p.ready(3, 1, topic.last.ID))
+			p.cancel()
+			ids["destination"] = kadm.TopicID{3}
+		}
+		require.Equal(t, kadm.TopicID{1}, source.last.ID)
+		require.Equal(t, kadm.TopicID{3}, destination.last.ID)
+		s.list = func(context.Context, string) (kadm.TopicDetails, error) {
+			return nil, kerr.TopicAuthorizationFailed
+		}
+		for _, topic := range f.topics {
+			p := topic.phase("check", time.Second)
+			err := p.ready(3, 1, kadm.TopicID{})
+			p.cancel()
+			require.ErrorIs(t, err, kerr.TopicAuthorizationFailed)
+			require.ErrorContains(t, err, "topic="+topic.name)
+			require.ErrorContains(t, err, "observed=id="+ids[topic.name].String())
+			require.Equal(t, ids[topic.name], topic.last.ID)
+		}
+		require.NoError(t, f.shutdown(time.Second, time.Second))
+		require.Equal(t, "close", s.events[len(s.events)-1])
+	})
+	t.Run("partial reservation closes acquired resources", func(t *testing.T) {
+		f, s := stubFixture(t, "source", "destination")
+		s.list = func(_ context.Context, name string) (kadm.TopicDetails, error) {
+			if name == "source" {
+				return kadm.TopicDetails{name: {Topic: name, Err: kerr.UnknownTopicOrPartition}}, nil
+			}
+			return kadm.TopicDetails{name: namedLayout(name, kadm.TopicID{7})}, nil
+		}
+		closed := false
+		f.onClose("reader", func() error { closed = true; return nil })
+		err := f.reserve()
+		require.ErrorContains(t, err, "topic=destination")
+		require.ErrorContains(t, err, "collision")
+		require.NoError(t, f.shutdown(time.Second, time.Second))
+		require.True(t, closed)
+		require.Equal(t, []string{"list source", "list destination", "close"}, s.events)
+	})
+	t.Run("collision leaves only the other name armed", func(t *testing.T) {
+		f, s := stubFixture(t, "source", "destination")
+		require.NoError(t, f.reserve())
+		source, dest := f.topics[0], f.topics[1]
+		source.owned = true
+		s.onCreate = func(ctx context.Context, name string) {
+			require.Equal(t, dest.name, name)
+			require.True(t, dest.owned)
+			require.Positive(t, s.timeout)
+			require.LessOrEqual(t, s.timeout, int32(8000))
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.LessOrEqual(t, time.Until(deadline), 8*time.Second)
+		}
+		s.createErr = kerr.TopicAlreadyExists
+		require.ErrorIs(t, dest.createInitial(3, 3), s.createErr)
+		require.False(t, dest.owned)
+		require.True(t, source.owned)
+		require.NoError(t, f.shutdown(time.Second, time.Second))
+		require.Equal(t, []string{"list source", "list destination", "create destination", "delete source", "list source", "close"}, s.events)
+	})
+	t.Run("ambiguous second create before launch", func(t *testing.T) {
+		f, s := stubFixture(t, "source", "destination")
+		require.NoError(t, f.reserve())
+		s.createRequestErr = context.DeadlineExceeded
+		require.ErrorIs(t, f.topics[1].createInitial(3, 3), s.createRequestErr)
+		require.False(t, f.topics[0].owned)
+		require.True(t, f.topics[1].owned)
+		require.NoError(t, f.shutdown(time.Second, time.Second))
+		require.Equal(t, []string{"list source", "list destination", "create destination", "delete destination", "list destination", "close"}, s.events)
+	})
+	t.Run("request error cannot disarm ownership", func(t *testing.T) {
+		f, s := stubFixture(t)
+		s.createRequestErr = kerr.TopicAlreadyExists
+		require.ErrorIs(t, f.topics[0].createInitial(1, 1), s.createRequestErr)
+		require.True(t, f.topics[0].owned)
+		require.NoError(t, f.shutdown(time.Second, time.Second))
+		require.Equal(t, []string{"create test", "delete test", "list test", "close"}, s.events)
+	})
+	t.Run("only definite named mutation results", func(t *testing.T) {
+		require.ErrorContains(t, mutationResult("a", "b", kerr.TopicAlreadyExists, kerr.TopicAlreadyExists), "malformed")
+		require.ErrorContains(t, mutationResult("a", "", nil, nil), "malformed")
+		require.ErrorIs(t, mutationResult("a", "a", kerr.InvalidRequest, nil), kerr.InvalidRequest)
+		require.ErrorIs(t, mutationResult("a", "a", kerr.TopicAlreadyExists, context.DeadlineExceeded), context.DeadlineExceeded)
+	})
+	for _, tc := range []struct {
+		name      string
+		competing bool
+	}{
+		{"retry during deletion", false},
+		{"do not retry competing creation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, s := stubFixture(t, "source", "destination")
+			topic := f.topics[1]
+			topic.owned = true
+			topic.last = namedLayout(topic.name, kadm.TopicID{1})
+			p := topic.phase("recreation", time.Second)
+			defer p.cancel()
+			require.NoError(t, p.delete(false))
+			s.createErr = kerr.TopicAlreadyExists
+			s.list = func(_ context.Context, name string) (kadm.TopicDetails, error) {
+				s.createErr = nil
+				if tc.competing {
+					return kadm.TopicDetails{name: namedLayout(name, kadm.TopicID{2})}, nil
+				}
+				return kadm.TopicDetails{name: topic.last}, nil
+			}
+			err := p.createFourPartitions()
+			want := []string{"delete destination", "create destination", "list destination"}
+			if tc.competing {
+				require.ErrorIs(t, err, kerr.TopicAlreadyExists)
+			} else {
+				require.NoError(t, err)
+				want = append(want, "create destination")
+			}
+			require.True(t, topic.owned)
+			s.list = nil
+			require.NoError(t, f.shutdown(time.Second, time.Second))
+			require.Equal(t, append(want, "delete destination", "list destination", "close"), s.events)
+		})
+	}
+	t.Run("join launches and auxiliary clients before either delete", func(t *testing.T) {
+		f, s := stubFixture(t, "source", "destination")
+		for _, topic := range f.topics {
+			topic.owned = true
+		}
+		workerErr, closeErr := errors.New("send failed"), errors.New("reader failed")
+		readerClosed := make(chan struct{})
+		f.onClose("reader", func() error {
+			close(readerClosed)
+			return closeErr
+		})
+		var senderClosed bool
+		f.onClose("sender", func() error { senderClosed = true; return nil })
+		relay := f.run("relay", func() error {
+			<-f.work.Done()
+			<-readerClosed
+			return workerErr
+		})
+		var managerReturned, launchJoined bool
+		f.start("manager", func() { <-f.work.Done(); managerReturned = true }, func() {
+			launchJoined = managerReturned
+		})
+		s.onDelete = func(context.Context, string) {
+			require.True(t, launchJoined)
+			require.True(t, senderClosed)
+			select {
+			case <-relay.done:
+			default:
+				require.FailNow(t, "delete before relay returned")
+			}
+		}
+		err := f.shutdown(time.Second, time.Second)
+		require.ErrorIs(t, err, workerErr)
+		require.ErrorIs(t, err, closeErr)
+		require.Equal(t, []string{"delete source", "list source", "delete destination", "list destination", "close"}, s.events)
+	})
+	t.Run("unjoined writer protects both names", func(t *testing.T) {
+		f, s := stubFixture(t, "source", "destination")
+		for _, topic := range f.topics {
+			topic.owned = true
+		}
+		block := make(chan struct{})
+		relay := f.run("relay", func() error { <-block; return nil })
+		f.start("manager", func() { <-f.work.Done() }, nil)
+		err := f.shutdown(100*time.Millisecond, time.Second)
+		close(block)
+		<-relay.done
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		for _, name := range []string{"source", "destination", "relay"} {
+			require.ErrorContains(t, err, name)
+		}
+		require.Equal(t, []string{"close"}, s.events)
+	})
+	for _, tc := range []struct {
+		name    string
+		failure error
+	}{
+		{"first cleanup fails", kerr.TopicAuthorizationFailed},
+		{"first cleanup times out", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, s := stubFixture(t, "source", "destination")
+			for _, topic := range f.topics {
+				topic.owned = true
+			}
+			f.cancel()
+			var first context.Context
+			s.onDelete = func(ctx context.Context, name string) {
+				require.NoError(t, ctx.Err())
+				require.Positive(t, s.timeout)
+				if name == "source" {
+					first = ctx
+					require.LessOrEqual(t, s.timeout, int32(250))
+					if tc.failure == context.DeadlineExceeded {
+						<-ctx.Done()
+						s.deleteErr = ctx.Err()
+					} else {
+						s.deleteErr = tc.failure
+					}
+					return
+				}
+				require.Error(t, first.Err())
+				s.deleteErr = nil
+			}
+			var confirmed []string
+			f.logf = func(_ string, args ...any) { confirmed = append(confirmed, args[0].(string)) }
+			err := f.shutdown(time.Second, 500*time.Millisecond)
+			require.ErrorIs(t, err, tc.failure)
+			require.ErrorContains(t, err, "topic=source")
+			require.Equal(t, []string{"destination"}, confirmed)
+			require.Equal(t, []string{"delete source", "delete destination", "list destination", "close"}, s.events)
+		})
+	}
 }

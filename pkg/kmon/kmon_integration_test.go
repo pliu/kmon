@@ -18,8 +18,8 @@ import (
 
 func TestKMonIntegration(t *testing.T) {
 	t.Parallel()
-	f := newIntegrationFixture(t, "service")
-	input := f.config()
+	topic := newIntegrationFixture(t, "service").topics[0]
+	input := topic.config()
 	input.SampleFrequencyMs = 200
 	input.TopicReconciliationFrequencyMin = 1
 	data, err := json.Marshal(input)
@@ -27,38 +27,38 @@ func TestKMonIntegration(t *testing.T) {
 	cfg, err := config.GetKMonConfigFromBytes(&data)
 	require.NoError(t, err)
 
-	kmon, err := NewKMonFromConfig(cfg, f.work)
+	kmon, err := NewKMonFromConfig(cfg, topic.f.work)
 	require.NoError(t, err)
 	kmon.topicManager.reconciliationInterval = 3 * time.Second
-	f.owned = true
-	f.start("KMon", kmon.Start, kmon.monitorWG.Wait)
+	topic.owned = true
+	topic.f.start("KMon", kmon.Start, kmon.monitorWG.Wait)
 
-	first := waitForRecovery(t, f, kmon, "startup", true)
+	first := waitForRecovery(t, topic, kmon, "startup", true)
 
-	deletion := f.phase(f.work, "explicit deletion", 8*time.Second)
+	deletion := topic.phase("explicit deletion", 8*time.Second)
 	defer deletion.cancel()
 	deletion.observed += fmt.Sprintf(" monitor=%p %s", first.monitor, first.stats)
 	require.NoError(t, deletion.delete(false))
-	t.Logf("%s deletion acknowledged after %s for %s", f.topic, time.Since(deletion.started), first)
+	t.Logf("%s deletion acknowledged after %s for %s", topic.name, time.Since(deletion.started), first)
 
-	second := waitForRecovery(t, f, kmon, "deletion recovery", false, first)
-	four := recreateWithFourPartitions(t, f, kmon, first, second)
-	waitForRecovery(t, f, kmon, "size correction", true, first, second, four)
+	second := waitForRecovery(t, topic, kmon, "deletion recovery", false, first)
+	four := recreateWithFourPartitions(t, topic, kmon, first, second)
+	waitForRecovery(t, topic, kmon, "size correction", true, first, second, four)
 }
 
-func waitForRecovery(t *testing.T, f *integrationFixture, kmon *KMon, phase string, samples bool, previous ...serviceObservation) serviceObservation {
+func waitForRecovery(t *testing.T, topic *fixtureTopic, kmon *KMon, phase string, samples bool, previous ...serviceObservation) serviceObservation {
 	t.Helper()
-	p := f.phase(f.work, phase, 15*time.Second)
+	p := topic.phase(phase, 15*time.Second)
 	defer p.cancel()
 	result, err := p.waitService(kmon.currentMonitor, serviceTarget{samples: samples, previous: previous})
 	require.NoError(t, err)
-	t.Logf("%s %s after %s: %s", f.topic, phase, time.Since(p.started), p.observed)
+	t.Logf("%s %s after %s: %s", topic.name, phase, time.Since(p.started), p.observed)
 	return result
 }
 
-func recreateWithFourPartitions(t *testing.T, f *integrationFixture, kmon *KMon, first, second serviceObservation) serviceObservation {
+func recreateWithFourPartitions(t *testing.T, topic *fixtureTopic, kmon *KMon, first, second serviceObservation) serviceObservation {
 	t.Helper()
-	p := f.phase(f.work, "four-partition fault", 8*time.Second)
+	p := topic.phase("four-partition fault", 8*time.Second)
 	defer p.cancel()
 	four := second
 	err := p.withFaultGuard(&kmon.topicManager.reconcileMu, func() error {
@@ -82,11 +82,11 @@ func recreateWithFourPartitions(t *testing.T, f *integrationFixture, kmon *KMon,
 		if m := kmon.currentMonitor(); m != second.monitor {
 			return p.failure("unchanged monitor after recreation", fmt.Errorf("current monitor=%p", m))
 		}
-		four.id = f.last.ID
+		four.id = topic.last.ID
 		if four.id == first.id {
 			return p.failure("distinct four-partition topic ID", fmt.Errorf("reused startup ID %s", first.id))
 		}
-		t.Logf("%s four-partition fault after %s: %s with monitor=%p %s", f.topic, time.Since(p.started), p.observed, second.monitor, second.stats)
+		t.Logf("%s four-partition fault after %s: %s with monitor=%p %s", topic.name, time.Since(p.started), p.observed, second.monitor, second.stats)
 		return nil
 	})
 	require.NoError(t, err, "expected monitor=%p %s", second.monitor, second.stats)
@@ -143,10 +143,10 @@ func TestIntegrationRecoveryObservation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, s := stubFixture(t)
-			p := f.phase(f.work, "observation", time.Second)
+			p := f.topics[0].phase("observation", time.Second)
 			defer p.cancel()
 			current := tc.before
-			s.list = func(context.Context) (kadm.TopicDetails, error) {
+			s.list = func(context.Context, string) (kadm.TopicDetails, error) {
 				current = tc.after
 				return kadm.TopicDetails{"test": tc.topic}, nil
 			}
@@ -163,19 +163,19 @@ func TestIntegrationRecoveryObservation(t *testing.T) {
 
 	t.Run("malformed monitor fails immediately", func(t *testing.T) {
 		f, s := stubFixture(t)
-		s.list = func(context.Context) (kadm.TopicDetails, error) {
+		s.list = func(context.Context, string) (kadm.TopicDetails, error) {
 			return kadm.TopicDetails{"test": fresh}, nil
 		}
 		m := newMonitor("broken", false)
 		delete(m.p2bStats, 2)
-		p := f.phase(f.work, "recovery", time.Second)
+		p := f.topics[0].phase("recovery", time.Second)
 		defer p.cancel()
 		_, err := p.waitService(func() *Monitor { return m }, intermediate)
 		require.ErrorContains(t, err, "missing p2bStats[2]")
 		require.Len(t, s.events, 1)
 
 		// A concurrent retriable metadata error must not mask the malformed monitor.
-		s.list = func(context.Context) (kadm.TopicDetails, error) { return nil, kerr.RequestTimedOut }
+		s.list = func(context.Context, string) (kadm.TopicDetails, error) { return nil, kerr.RequestTimedOut }
 		_, err = p.waitService(func() *Monitor { return m }, intermediate)
 		require.ErrorContains(t, err, "missing p2bStats[2]")
 		require.ErrorContains(t, err, kerr.RequestTimedOut.Error())
@@ -184,14 +184,14 @@ func TestIntegrationRecoveryObservation(t *testing.T) {
 
 	t.Run("timeout keeps last snapshot", func(t *testing.T) {
 		f, s := stubFixture(t)
-		s.list = func(ctx context.Context) (kadm.TopicDetails, error) {
+		s.list = func(ctx context.Context, _ string) (kadm.TopicDetails, error) {
 			if len(s.events) == 1 {
 				return kadm.TopicDetails{"test": fresh}, nil
 			}
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		p := f.phase(f.work, "recovery", 250*time.Millisecond)
+		p := f.topics[0].phase("recovery", 250*time.Millisecond)
 		defer p.cancel()
 		_, err := p.waitService(func() *Monitor { return empty }, recovery)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -203,7 +203,7 @@ func TestIntegrationRecoveryObservation(t *testing.T) {
 
 	t.Run("busy guard times out without entering", func(t *testing.T) {
 		f, _ := stubFixture(t)
-		p := f.phase(f.work, "fault", 100*time.Millisecond)
+		p := f.topics[0].phase("fault", 100*time.Millisecond)
 		defer p.cancel()
 		var mu sync.Mutex
 		mu.Lock()
@@ -223,8 +223,9 @@ func TestIntegrationRecoveryObservation(t *testing.T) {
 
 	t.Run("ambiguous write releases guard without retry", func(t *testing.T) {
 		f, s := stubFixture(t)
+		f.topics[0].owned = true
 		s.createErr = kerr.RequestTimedOut
-		p := f.phase(f.work, "fault", time.Second)
+		p := f.topics[0].phase("fault", time.Second)
 		defer p.cancel()
 		var mu sync.Mutex
 		err := p.withFaultGuard(&mu, func() error {
@@ -239,10 +240,11 @@ func TestIntegrationRecoveryObservation(t *testing.T) {
 
 	t.Run("cancellation during deletion releases guard", func(t *testing.T) {
 		f, s := stubFixture(t)
-		p := f.phase(f.work, "fault", time.Second)
+		p := f.topics[0].phase("fault", time.Second)
 		defer p.cancel()
 		var mu sync.Mutex
-		s.onDelete = func(context.Context) {
+		f.topics[0].owned = true
+		s.onDelete = func(context.Context, string) {
 			require.False(t, mu.TryLock())
 			f.cancel()
 		}
