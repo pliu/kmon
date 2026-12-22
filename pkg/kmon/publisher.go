@@ -65,6 +65,7 @@ func (m *Monitor) startPublishing(parent context.Context) func() {
 		}
 		m.mu.Unlock()
 		cancel()
+		m.retireQuantiles()
 		m.work.Wait()
 
 		m.closeClients()

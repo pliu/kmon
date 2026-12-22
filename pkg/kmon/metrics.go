@@ -1,9 +1,60 @@
 package kmon
 
 import (
+	"context"
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
+
+type quantilePair struct {
+	gauge     *prometheus.GaugeVec
+	partition string
+}
+
+// The vectors are shared across monitors. Serialize each pair's writes and
+// ownership transfer with retirement so a late refresh cannot restore it.
+var (
+	quantilesMu    sync.Mutex
+	quantileOwners = make(map[quantilePair]*Monitor)
+)
+
+func (m *Monitor) commitQuantiles(ctx context.Context, gauge *prometheus.GaugeVec, partition string, values []int64, available bool) {
+	if !available {
+		return
+	}
+	quantilesMu.Lock()
+	defer quantilesMu.Unlock()
+	if m.quantilesRetired || ctx.Err() != nil {
+		return
+	}
+	gauge.WithLabelValues(partition, "p50").Set(float64(values[0]))
+	gauge.WithLabelValues(partition, "p99").Set(float64(values[1]))
+	quantileOwners[quantilePair{gauge, partition}] = m
+}
+
+// Caller holds quantilesMu.
+func (m *Monitor) deleteQuantilesLocked(pair quantilePair) {
+	if quantileOwners[pair] != m {
+		return
+	}
+	pair.gauge.DeleteLabelValues(pair.partition, "p50")
+	pair.gauge.DeleteLabelValues(pair.partition, "p99")
+	delete(quantileOwners, pair)
+}
+
+func (m *Monitor) retireQuantiles() {
+	quantilesMu.Lock()
+	defer quantilesMu.Unlock()
+	if m.quantilesRetired {
+		return
+	}
+	m.quantilesRetired = true
+	for pair := range quantileOwners {
+		m.deleteQuantilesLocked(pair)
+	}
+}
 
 var (
 	E2EMessageLatencyQuantile = promauto.NewGaugeVec(

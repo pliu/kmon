@@ -326,6 +326,16 @@ func newMonitorHarness(t *testing.T, mirror bool) *monitorHarness {
 		consumer = newProbeClient()
 	}
 	m := NewMonitorWithClients(producer, "source", consumer, "id", 3, time.Hour, 5*time.Minute, mirror)
+	warming, timer := controlWarmup(t, m)
+	ctx, cancel := context.WithCancel(context.Background())
+	return &monitorHarness{
+		monitor: m, producer: producer, consumer: consumer, before: readProduceCounts(t),
+		warming: warming, timer: timer, ctx: ctx, cancel: cancel,
+	}
+}
+
+func controlWarmup(t *testing.T, m *Monitor) (<-chan time.Duration, *time.Timer) {
+	t.Helper()
 	warming := make(chan time.Duration, 1)
 	timer := time.NewTimer(time.Hour)
 	t.Cleanup(func() { timer.Stop() })
@@ -333,11 +343,7 @@ func newMonitorHarness(t *testing.T, mirror bool) *monitorHarness {
 		warming <- d
 		return timer
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	return &monitorHarness{
-		monitor: m, producer: producer, consumer: consumer, before: readProduceCounts(t),
-		warming: warming, timer: timer, ctx: ctx, cancel: cancel,
-	}
+	return warming, timer
 }
 
 func (h *monitorHarness) start(t *testing.T) <-chan struct{} {

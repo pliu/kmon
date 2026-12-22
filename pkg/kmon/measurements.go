@@ -165,32 +165,30 @@ func (m *Monitor) partitionLabel(partition int) string {
 }
 
 func (m *Monitor) updateQuantilesLoop(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+	ticks, stop := m.clock.quantileTicker(time.Second)
+	defer stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			for partition := range m.measurements {
-				partitionLabel := m.partitionLabel(partition)
-				m.updateQuantiles(m.e2eStats[partition], E2EMessageLatencyQuantile, partitionLabel)
-				m.updateQuantiles(m.p2bStats[partition], P2BMessageLatencyQuantile, partitionLabel)
-				m.updateQuantiles(m.b2cStats[partition], B2CMessageLatencyQuantile, partitionLabel)
-				m.updateQuantiles(m.producerAckStats[partition], ProducerAckLatencyQuantile, partitionLabel)
-			}
+		case <-ticks:
+			m.refreshQuantiles(ctx)
 		}
 	}
 }
 
-func (m *Monitor) updateQuantiles(stats *stats.Stats, gauge *prometheus.GaugeVec, partitionLabel string) {
-	percentiles := []float64{50, 99}
-	res, ok := stats.Percentile(percentiles)
-	if !ok {
-		return
+func (m *Monitor) refreshQuantiles(ctx context.Context) {
+	for p := range m.producerAckStats {
+		label := m.partitionLabel(p)
+		m.updateQuantiles(ctx, m.producerAckStats[p], ProducerAckLatencyQuantile, label)
+		m.updateQuantiles(ctx, m.p2bStats[p], P2BMessageLatencyQuantile, label)
+		m.updateQuantiles(ctx, m.b2cStats[p], B2CMessageLatencyQuantile, label)
+		m.updateQuantiles(ctx, m.e2eStats[p], E2EMessageLatencyQuantile, label)
 	}
-	for i, val := range percentiles {
-		gauge.WithLabelValues(partitionLabel, fmt.Sprintf("p%d", int(val))).Set(float64(res[i]))
-	}
+}
+
+func (m *Monitor) updateQuantiles(ctx context.Context, window *stats.Stats, gauge *prometheus.GaugeVec, partition string) {
+	values, ok := window.Percentile([]float64{50, 99})
+	m.commitQuantiles(ctx, gauge, partition, values, ok)
 }
