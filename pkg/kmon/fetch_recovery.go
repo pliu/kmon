@@ -33,6 +33,14 @@ const topicLevelPartition int32 = -1
 type fetchState struct {
 	topic    string
 	affected *set.Set[int32]
+	renewal  mirrorRenewal
+}
+
+// Retry timing and failure reporting span all clients in one incident.
+type mirrorRenewal struct {
+	nextAttempt     time.Time
+	cooldown        time.Duration
+	reportedFailure bool
 }
 
 func (m *Monitor) consumeLoop(ctx context.Context) {
@@ -55,19 +63,57 @@ func (m *Monitor) consumeLoop(ctx context.Context) {
 			m.openIncident(poll.firstStale, now)
 		} else if state.affected.Len() == 0 && m.incident.Load() != nil {
 			m.incident.Store(nil)
+			state.renewal = mirrorRenewal{}
 		}
 		if poll.terminal {
 			return
 		}
 		if poll.hasRecords || poll.errors == 0 {
 			delay = initialDelay
-			continue
+		} else {
+			if err := m.pollDelay(ctx, delay); err != nil {
+				return
+			}
+			delay = min(2*delay, time.Second)
 		}
-		if err := m.pollDelay(ctx, delay); err != nil {
-			return
+		if poll.firstStale.Err != nil && m.isMirror {
+			m.renewMirrorConsumer(ctx, &state)
 		}
-		delay = min(2*delay, time.Second)
 	}
+}
+
+// Only consumeLoop touches the current consumer until teardown joins it.
+func (m *Monitor) renewMirrorConsumer(ctx context.Context, state *fetchState) {
+	if m.consumerFactory == nil || m.consumerClient == m.producerClient || ctx.Err() != nil {
+		return
+	}
+	r := &state.renewal
+	now := m.clock.now()
+	if now.Before(r.nextAttempt) {
+		return
+	}
+	r.cooldown = min(time.Minute, max(time.Second, 2*r.cooldown))
+	r.nextAttempt = now.Add(r.cooldown)
+	next, err := m.consumerFactory()
+	if err != nil {
+		if !r.reportedFailure {
+			r.reportedFailure = true
+			m.incidentLogger.Warn().Str("topic", state.topic).Str("uuid", m.instanceUUID).
+				Err(err).Msg("Failed to renew mirror consumer")
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		next.Close()
+		return
+	}
+	retired := m.consumerClient
+	m.consumerClient = next
+	// The replacement may have fewer partitions. Carry the retired client's
+	// evidence at topic level and track the new client's partitions individually.
+	state.affected = set.NewSet[int32]()
+	state.affected.Add(topicLevelPartition)
+	retired.Close()
 }
 
 func (m *Monitor) handleFetches(fetches kgo.Fetches, now time.Time, state *fetchState) pollSummary {

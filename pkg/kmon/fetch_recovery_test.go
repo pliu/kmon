@@ -84,6 +84,10 @@ func namedFetch(topic string, partitions ...kgo.FetchPartition) kgo.Fetch {
 
 func TestFetchRecovery(t *testing.T) {
 	t.Run("service wake during mixed fetches", testServiceFetchRecovery)
+	t.Run("mirror renewal", testMirrorRenewal)
+	t.Run("mirror renewal healthy peer", testMirrorRenewalHealthyPeer)
+	t.Run("mirror renewal retries", testMirrorRenewalRetries)
+	t.Run("mirror renewal cancellation", testMirrorRenewalCancellation)
 	for _, mirror := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mirror=%t", mirror), func(t *testing.T) {
 			t.Run("error only", func(t *testing.T) { testErrorOnly(t, mirror) })

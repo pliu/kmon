@@ -88,6 +88,7 @@ func TestProbeClients(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(m.producerClient.Close)
 		require.Same(t, m.producerClient, m.consumerClient)
+		require.Nil(t, m.consumerFactory)
 		requireProbePolicy(t, m.probePolicy, 3, 10_000, 64)
 		requireClientOptions(t, m.producerClient.(*kgo.Client), source, 10_000, 5*time.Second, 5*time.Second, "source")
 	})
@@ -103,6 +104,17 @@ func TestProbeClients(t *testing.T) {
 		requireProbePolicy(t, m.probePolicy, 10_000, 10_001, 1)
 		requireClientOptions(t, m.producerClient.(*kgo.Client), source, 10_001, 5*time.Second, 5*time.Second)
 		requireClientOptions(t, m.consumerClient.(*kgo.Client), destination, 10_000, 0, 10*time.Second, "destination")
+
+		require.NotNil(t, m.consumerFactory)
+		mirror.ConsumerMonitoringTopic = "changed"
+		mirror.ConsumerKafkaConfig = source
+		next, err := m.consumerFactory()
+		require.NoError(t, err)
+		t.Cleanup(next.Close)
+		require.NotSame(t, m.consumerClient, next)
+		require.NotSame(t, m.producerClient, next)
+		requireClientOptions(t, next.(*kgo.Client), destination, 10_000, 0, 10*time.Second, "destination")
+		require.Equal(t, false, next.(*kgo.Client).OptValue(kgo.AllowAutoTopicCreation))
 	})
 
 	t.Run("invalid seeds", func(t *testing.T) {

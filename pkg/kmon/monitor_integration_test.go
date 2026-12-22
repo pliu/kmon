@@ -39,13 +39,22 @@ func checkStandaloneMonitor(t *testing.T, f *integrationFixture, mirror bool) {
 	defer startup.cancel()
 	m, err := NewMonitorFromConfig(cfg, partitions)
 	require.NoError(t, err)
-	f.start("Monitor", func() { m.Start(f.work) }, nil)
-
+	started := false
+	defer func() {
+		if !started {
+			m.producerClient.Close()
+			if m.consumerClient != m.producerClient {
+				m.consumerClient.Close()
+			}
+		}
+	}()
 	if mirror {
 		require.NotSame(t, m.producerClient, m.consumerClient)
 	} else {
 		require.Same(t, m.producerClient, m.consumerClient)
 	}
+	f.start("Monitor", func() { m.Start(f.work) }, nil)
+	started = true
 
 	want := fmt.Sprintf("mirror=%t, %d partitions, all four families populated at indices 0..%d", mirror, partitions, indices-1)
 	require.NoError(t, startup.poll(want, func() (bool, error) {

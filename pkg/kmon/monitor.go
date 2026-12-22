@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ type Monitor struct {
 	producerClient   clients.KgoClient
 	producerTopic    string
 	consumerClient   clients.KgoClient
+	consumerFactory  func() (clients.KgoClient, error)
 	consumerTopic    string
 	instanceUUID     string
 	partitions       int
@@ -113,9 +115,15 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 	if err != nil {
 		return nil, err
 	}
-	consumerClient := producerClient
+	var consumerClient clients.KgoClient = producerClient
+	var consumerFactory func() (clients.KgoClient, error)
 	if isMirror {
-		consumerClient, err = clients.GetFranzGoClient(cfg.ConsumerKafkaConfig, cfg.ConsumerMonitoringTopic)
+		destination := cfg.ConsumerMonitoringTopic
+		consumerConfig := config.KafkaConfig{SeedBrokers: slices.Clone(cfg.ConsumerKafkaConfig.SeedBrokers)}
+		consumerFactory = func() (clients.KgoClient, error) {
+			return clients.GetFranzGoClient(&consumerConfig, destination)
+		}
+		consumerClient, err = consumerFactory()
 		if err != nil {
 			producerClient.Close()
 			return nil, err
@@ -129,6 +137,7 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 	m := newMonitorWithClients(producerClient, cfg.ProducerMonitoringTopic, consumerClient, instanceUUID, partitions, sampleFrequency, statsWindow, isMirror, capacity)
 	if isMirror {
 		m.consumerTopic = cfg.ConsumerMonitoringTopic
+		m.consumerFactory = consumerFactory
 	}
 	return m, nil
 }
