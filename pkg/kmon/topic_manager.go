@@ -348,8 +348,10 @@ func (tm *TopicManager) generateTopicConfigs() []kmsg.CreateTopicsRequestTopicCo
 // (this allows us to test individual brokers)
 // TODO: Use more replicas for cross-cluster testing?
 func (tm *TopicManager) generatePartitionAssignment(brokerIDs *set.Set[int32]) []kmsg.CreateTopicsRequestTopicReplicaAssignment {
+	ids := brokerIDs.Items()
+	slices.Sort(ids)
 	replicaAssignments := []kmsg.CreateTopicsRequestTopicReplicaAssignment{}
-	for i, brokerID := range brokerIDs.Items() {
+	for i, brokerID := range ids {
 		replicaAssignment := kmsg.NewCreateTopicsRequestTopicReplicaAssignment()
 		replicaAssignment.Partition = int32(i)
 		replicaAssignment.Replicas = []int32{brokerID}

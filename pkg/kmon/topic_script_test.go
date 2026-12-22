@@ -260,7 +260,7 @@ func requireManagedCreate(t *testing.T, req kmsg.Request, brokers ...int32) {
 		require.Len(t, p.Replicas, 1)
 		assigned = append(assigned, p.Replicas[0])
 	}
-	require.ElementsMatch(t, brokers, assigned)
+	require.Equal(t, brokers, assigned)
 	settings := make(map[string]string)
 	require.Len(t, topic.Configs, 3)
 	for _, setting := range topic.Configs {
