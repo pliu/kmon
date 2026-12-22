@@ -242,6 +242,8 @@ func TestTopicIdentity(t *testing.T) {
 
 	t.Run("broker discovery", testTopicBrokerDiscovery)
 	t.Run("scheduled replacement", testScheduledReplacement)
+	t.Run("incident retries", testIncidentRetries)
+	t.Run("incident failure delay", testIncidentFailureDelay)
 	t.Run("repairs", testTopicRepairs)
 	t.Run("cancellation", testTopicMetadataCancellation)
 }

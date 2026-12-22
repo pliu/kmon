@@ -32,6 +32,10 @@ type TopicManager struct {
 	previousBrokerSet       *set.Set[int32]
 	changeDetectedCallback  func()
 	doneReconcilingCallback func(int)
+	activeIncident          func() incidentPair
+	wake                    chan struct{}
+	newRetryTimer           func(time.Duration) (<-chan time.Time, func())
+	failureDelay            func(context.Context, time.Duration) error
 
 	// Only the serialized pass owns these fields. An accepted create can
 	// advance previousBrokerSet before the new monitor is installed.
@@ -58,6 +62,7 @@ func NewTopicManagerFromConfig(cfg *config.KMonConfig) (*TopicManager, error) {
 		listTopics:             admin.ListTopics,
 		listBrokers:            admin.ListBrokers,
 		metadataDelay:          waitForDelay,
+		wake:                   make(chan struct{}, 1),
 		topicName:              cfg.ProducerMonitoringTopic,
 		reconciliationInterval: time.Duration(cfg.GetTopicReconciliationFrequencyMin()) * time.Minute,
 	}, nil
@@ -71,16 +76,60 @@ func (tm *TopicManager) Start(ctx context.Context) {
 	tm.run(ctx, ticker.C)
 }
 
+// A wake carries no identity. Even a retiring monitor can leave a signal
+// for the loop to check the latest published incident.
+func (tm *TopicManager) signalIncident() {
+	select {
+	case tm.wake <- struct{}{}:
+	default:
+	}
+}
+
+type incidentPair struct {
+	monitor  *Monitor
+	incident *staleIncident
+}
+
+type incidentRetry struct {
+	pair  incidentPair
+	delay time.Duration
+	ready <-chan time.Time
+	stop  func()
+}
+
+func (r *incidentRetry) cancel() {
+	if r.stop != nil {
+		r.stop()
+	}
+	*r = incidentRetry{}
+}
+
+type passReason int
+
+const (
+	scheduledPass passReason = iota
+	incidentWake
+	incidentTimeout
+)
+
 func (tm *TopicManager) run(ctx context.Context, ticks <-chan time.Time) {
+	var retry incidentRetry
+	defer retry.cancel()
+	reason := scheduledPass
+	wait := tm.failureDelay
+	if wait == nil {
+		wait = waitForDelay
+	}
 	for ctx.Err() == nil {
-		if err := tm.maybeReconcileTopic(ctx); err != nil {
+		if err := tm.checkTopic(ctx, reason, ticks, &retry); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			log.Error().Err(err).Msg("failed to reconcile topic - retrying in 5s")
-			if err := waitForDelay(ctx, 5*time.Second); err != nil {
+			if err := wait(ctx, 5*time.Second); err != nil {
 				return
 			}
+			reason = scheduledPass
 			continue
 		}
 		select {
@@ -88,6 +137,11 @@ func (tm *TopicManager) run(ctx context.Context, ticks <-chan time.Time) {
 			log.Info().Msg("Stopping TopicManager instance")
 			return
 		case <-ticks:
+			reason = scheduledPass
+		case <-tm.wake:
+			reason = incidentWake
+		case <-retry.ready:
+			reason = incidentTimeout
 		}
 	}
 }
@@ -103,6 +157,10 @@ func waitForDelay(ctx context.Context, delay time.Duration) error {
 }
 
 func (tm *TopicManager) maybeReconcileTopic(ctx context.Context) error {
+	return tm.checkTopic(ctx, scheduledPass, nil, nil)
+}
+
+func (tm *TopicManager) checkTopic(ctx context.Context, reason passReason, ticks <-chan time.Time, retry *incidentRetry) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -112,12 +170,67 @@ func (tm *TopicManager) maybeReconcileTopic(ctx context.Context) error {
 		return err
 	}
 
-	log.Info().Msg("Checking whether to reconcile topic")
+	if retry == nil {
+		// A direct check neither consumes signals nor owns the loop's timer.
+		return tm.reconcileLocked(ctx, false)
+	}
 
+	// Merge signals that became ready together or while waiting for
+	// reconcileMu. Drain before sampling so a later incident can't be lost.
+	woke := reason == incidentWake
+	select {
+	case <-tm.wake:
+		woke = true
+	default:
+	}
+	select {
+	case <-ticks:
+		reason = scheduledPass
+	default:
+	}
+
+	var pair incidentPair
+	if tm.activeIncident != nil {
+		pair = tm.activeIncident()
+	}
+	// A timer covers only its original pair. A wake covers any new
+	// incident, including one that opened while an old wake was queued.
+	pending := pair.incident != nil && pair == retry.pair
+	retryDue := reason == incidentTimeout && pending
+	newIncident := woke && pair.incident != nil && !pending
+	if reason != scheduledPass && !retryDue && !newIncident {
+		if !pending {
+			retry.cancel()
+		}
+		return nil
+	}
+	delay := time.Second
+	if pending {
+		delay = min(2*retry.delay, time.Minute)
+	}
+	retry.cancel()
+
+	if err := tm.reconcileLocked(ctx, reason != scheduledPass); err != nil {
+		return err
+	}
+	if pair.incident != nil && pair == tm.activeIncident() {
+		retry.pair, retry.delay = pair, delay
+		if tm.newRetryTimer != nil {
+			retry.ready, retry.stop = tm.newRetryTimer(delay)
+		} else {
+			timer := time.NewTimer(delay)
+			retry.ready, retry.stop = timer.C, func() { timer.Stop() }
+		}
+	}
+	return nil
+}
+
+func (tm *TopicManager) reconcileLocked(ctx context.Context, early bool) error {
+	log.Info().Msg("Checking whether to reconcile topic")
 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, 1*time.Minute)
 	defer timeoutCancel()
 
-	if err := tm.reconcileTopic(timeoutCtx); err != nil {
+	if err := tm.reconcileTopic(timeoutCtx, early); err != nil {
 		if ctxErr := timeoutCtx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = fmt.Errorf("%w: %w", err, ctxErr)
 		}

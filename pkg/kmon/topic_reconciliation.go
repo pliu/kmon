@@ -10,10 +10,13 @@ import (
 )
 
 // Start each pass from fresh metadata, including after an ambiguous write.
-func (tm *TopicManager) reconcileTopic(ctx context.Context) error {
+func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 	obs, err := tm.observeTopic(ctx)
 	if err != nil {
 		return err
+	}
+	if early && !tm.reconciling && obs.present && obs == tm.applied {
+		return nil
 	}
 	brokers, err := tm.getAllBrokers(ctx, obs)
 	if err != nil {
@@ -72,7 +75,9 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context) error {
 		}
 		if !tm.reconciling {
 			tm.reconciling = true
-			tm.changeDetectedCallback()
+			if tm.changeDetectedCallback != nil {
+				tm.changeDetectedCallback()
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -125,7 +130,9 @@ func (tm *TopicManager) confirmChange(ctx context.Context, obs topicObservation,
 }
 
 func (tm *TopicManager) installTopic(obs topicObservation, brokers *set.Set[int32]) {
-	tm.doneReconcilingCallback(obs.partitions)
+	if tm.doneReconcilingCallback != nil {
+		tm.doneReconcilingCallback(obs.partitions)
+	}
 	tm.applied, tm.appliedBrokers = obs, brokers
 	tm.previousBrokerSet = brokers
 	tm.reconciling = false

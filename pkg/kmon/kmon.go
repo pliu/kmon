@@ -16,6 +16,7 @@ type KMon struct {
 	cfg               *config.KMonConfig
 	rootCtx           context.Context
 	monitorCancelFunc context.CancelFunc
+	newMonitor        func(*config.KMonConfig, int) (*Monitor, error)
 }
 
 func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, error) {
@@ -34,12 +35,25 @@ func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, erro
 func (k *KMon) Start() {
 	k.topicManager.changeDetectedCallback = k.changeDetectedCallback
 	k.topicManager.doneReconcilingCallback = k.doneReconcilingCallback
+	k.topicManager.activeIncident = k.activeIncident
 
 	k.topicManager.Start(k.rootCtx)
 }
 
 func (k *KMon) currentMonitor() *Monitor {
 	return k.monitor.Load()
+}
+
+func (k *KMon) activeIncident() incidentPair {
+	m := k.currentMonitor()
+	if m == nil || m.isMirror {
+		return incidentPair{}
+	}
+	incident := m.incident.Load()
+	if incident == nil || k.currentMonitor() != m {
+		return incidentPair{}
+	}
+	return incidentPair{m, incident}
 }
 
 func (k *KMon) changeDetectedCallback() {
@@ -51,9 +65,16 @@ func (k *KMon) changeDetectedCallback() {
 }
 
 func (k *KMon) doneReconcilingCallback(numPartitions int) {
-	monitor, err := NewMonitorFromConfig(k.cfg, numPartitions)
+	newMonitor := k.newMonitor
+	if newMonitor == nil {
+		newMonitor = NewMonitorFromConfig
+	}
+	monitor, err := newMonitor(k.cfg, numPartitions)
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to create monitor instance")
+	}
+	if !monitor.isMirror && k.topicManager != nil {
+		monitor.wakeManager = k.topicManager.signalIncident
 	}
 	monitorCtx, monitorCancel := context.WithCancel(k.rootCtx)
 	k.monitorCancelFunc = monitorCancel
