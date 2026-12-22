@@ -31,6 +31,7 @@ func TestKMonIntegration(t *testing.T) {
 	topic.f.startKMon(kmon)
 
 	first := waitForRecovery(t, topic, kmon, "startup", true)
+	baseline := managedPlacement(t, "startup", topic.last, first)
 
 	deletion := topic.phase("explicit deletion", 8*time.Second)
 	defer deletion.cancel()
@@ -39,8 +40,34 @@ func TestKMonIntegration(t *testing.T) {
 	t.Logf("%s deletion acknowledged after %s for %s", topic.name, time.Since(deletion.started), first)
 
 	second := waitForRecovery(t, topic, kmon, "deletion recovery", false, first)
+	recovered := managedPlacement(t, "deletion recovery", topic.last, second)
+	require.Equal(t, baseline, recovered, "deletion recovery id=%s placement=%v", second.id, recovered)
+
 	four := recreateWithFourPartitions(t, topic, kmon, first, second)
-	waitForRecovery(t, topic, kmon, "size correction", true, first, second, four)
+	final := waitForRecovery(t, topic, kmon, "size correction", true, first, second, four)
+	corrected := managedPlacement(t, "size correction", topic.last, final)
+	require.Equal(t, baseline, corrected, "size correction id=%s placement=%v", final.id, corrected)
+}
+
+func managedPlacement(t *testing.T, phase string, td kadm.TopicDetail, obs serviceObservation) [3]int32 {
+	t.Helper()
+	detail := phase + " " + describeTopic(td)
+	require.NotZero(t, td.ID, detail)
+	require.Equal(t, obs.id, td.ID, detail)
+
+	var placement [3]int32
+	require.Len(t, td.Partitions, len(placement), detail)
+	for i := range placement {
+		part, ok := td.Partitions[int32(i)]
+		require.Truef(t, ok, "%s missing partition %d", detail, i)
+		require.Len(t, part.Replicas, 1, detail)
+		placement[i] = part.Replicas[0]
+		require.GreaterOrEqual(t, placement[i], int32(0), detail)
+		if i > 0 {
+			require.Greater(t, placement[i], placement[i-1], detail)
+		}
+	}
+	return placement
 }
 
 func waitForRecovery(t *testing.T, topic *fixtureTopic, kmon *KMon, phase string, samples bool, previous ...serviceObservation) serviceObservation {
