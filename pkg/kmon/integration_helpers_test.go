@@ -253,6 +253,7 @@ func (topic *fixtureTopic) cleanup(parent context.Context, budget time.Duration)
 type integrationPhase struct {
 	topic     *fixtureTopic
 	deletedID kadm.TopicID
+	createdID kadm.TopicID
 	ctx       context.Context
 	cancel    context.CancelFunc
 	name      string
@@ -566,6 +567,7 @@ func (p *integrationPhase) create(partitions, replicas int, configs map[string]*
 		}
 		if err == nil {
 			p.deletedID = kadm.TopicID{}
+			p.createdID = resp.ID
 		}
 		return err == nil, err
 	})
