@@ -293,6 +293,22 @@ func testTopicRepairs(t *testing.T) {
 		})
 	}
 
+	t.Run("scheduled check retries when the listing loses the installed topic", func(t *testing.T) {
+		s := running(t, a)
+		s.see(a, 1)
+		s.listAt(1, kadm.TopicDetails{})
+		require.ErrorContains(t, s.pass(t, ctx), "conflicting")
+		require.Empty(t, s.events)
+		require.Nil(t, s.tm.pending)
+		require.Equal(t, idA, s.tm.applied.id)
+
+		s.see(missing, 5)
+		s.see(b, 5)
+		require.NoError(t, s.pass(t, ctx))
+		require.Equal(t, []string{"withdraw", "create", "install 2"}, s.events)
+		require.Equal(t, idB, s.tm.applied.id)
+	})
+
 	t.Run("final listing finds original after named absences", func(t *testing.T) {
 		s := running(t, a)
 		s.see(missing, 5)

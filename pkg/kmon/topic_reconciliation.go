@@ -46,6 +46,10 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 			}
 		}
 		if tm.isCurrent(obs, brokers.ids) {
+			if brokers.presenceConflict {
+				// Keep the running monitor and use the normal failure retry.
+				return errors.New("conflicting named and listed topic presence")
+			}
 			// Learning an ID on a legacy layout doesn't imply replacement.
 			tm.applied.id = obs.id
 			return nil
