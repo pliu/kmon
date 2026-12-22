@@ -2,11 +2,11 @@ package kmon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +22,7 @@ type Monitor struct {
 	producerClient   clients.KgoClient
 	producerTopic    string
 	consumerClient   clients.KgoClient
+	consumerTopic    string
 	instanceUUID     string
 	partitions       int
 	probePolicy      probePolicy
@@ -32,6 +33,12 @@ type Monitor struct {
 	sampleFrequency  time.Duration
 	isMirror         bool
 	clock            monitorClock
+
+	incident        atomic.Pointer[staleIncident]
+	incidentLogger  *log.Logger
+	observeIncident func(staleIncident)
+	wakeManager     func()
+	pollDelay       func(context.Context, time.Duration) error
 
 	mu           sync.Mutex
 	parent       context.Context
@@ -61,12 +68,17 @@ func newMonitorWithClients(producerClient clients.KgoClient, producerTopic strin
 		producerClient:  producerClient,
 		producerTopic:   producerTopic,
 		consumerClient:  consumerClient,
+		incidentLogger:  &log.DefaultLogger,
+		pollDelay:       waitForDelay,
 		instanceUUID:    instanceUUID,
 		partitions:      partitions,
 		probePolicy:     newProbePolicy(partitions, capacity),
 		sampleFrequency: sampleFrequency,
 		isMirror:        isMirror,
 		clock:           monitorClock{now: time.Now, warmupTimer: time.NewTimer, schedule: scheduleDeadline},
+	}
+	if !isMirror {
+		m.consumerTopic = producerTopic
 	}
 	m.p2bStats = make(map[int]*stats.Stats)
 	m.b2cStats = make(map[int]*stats.Stats)
@@ -114,7 +126,11 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 	sampleFrequency := time.Duration(cfg.GetSampleFrequencyMs()) * time.Millisecond
 	statsWindow := time.Duration(cfg.GetStatsWindowSeconds()) * time.Second
 
-	return newMonitorWithClients(producerClient, cfg.ProducerMonitoringTopic, consumerClient, instanceUUID, partitions, sampleFrequency, statsWindow, isMirror, capacity), nil
+	m := newMonitorWithClients(producerClient, cfg.ProducerMonitoringTopic, consumerClient, instanceUUID, partitions, sampleFrequency, statsWindow, isMirror, capacity)
+	if isMirror {
+		m.consumerTopic = cfg.ConsumerMonitoringTopic
+	}
+	return m, nil
 }
 
 func (m *Monitor) Start(ctx context.Context) {
@@ -156,34 +172,6 @@ func (m *Monitor) Start(ctx context.Context) {
 			return
 		case <-ticker.C:
 			m.publishProbeBatch(ctx)
-		}
-	}
-}
-
-func (m *Monitor) consumeLoop(ctx context.Context) {
-	for ctx.Err() == nil {
-		fetches := m.consumerClient.PollFetches(ctx)
-		if ctx.Err() != nil || (fetches.IsClientClosed() && fetches.Empty()) {
-			return
-		}
-
-		now := m.clock.now()
-		terminal := false
-		fetches.EachError(func(_ string, partition int32, err error) {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, kgo.ErrClientClosed) {
-				terminal = true
-				return
-			}
-			p := m.measurementPartition(int(partition))
-			ConsumeMessageFailureCount.WithLabelValues(m.partitionLabel(p)).Inc()
-		})
-
-		// A terminal entry can accompany real errors and healthy records.
-		fetches.EachRecord(func(record *kgo.Record) {
-			m.handleConsumedRecord(record, now)
-		})
-		if terminal {
-			return
 		}
 	}
 }
