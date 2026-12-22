@@ -68,6 +68,9 @@ func (k *KMon) activeIncident() *staleIncident {
 }
 
 func (k *KMon) changeDetectedCallback() {
+	if outgoing := k.currentMonitor(); outgoing != nil {
+		outgoing.retireQuantiles()
+	}
 	k.monitor.Store(nil)
 	if k.monitorCancelFunc != nil {
 		k.monitorCancelFunc()
