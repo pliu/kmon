@@ -89,9 +89,9 @@ func requireMeasurements(t *testing.T, want latencyGauges, counts messageCounter
 
 func requireRetired(t *testing.T, m *Monitor) {
 	t.Helper()
-	quantilesMu.Lock()
-	defer quantilesMu.Unlock()
-	require.True(t, m.quantilesRetired)
+	gaugesMu.Lock()
+	defer gaugesMu.Unlock()
+	require.True(t, m.gaugesRetired)
 	for pair, owner := range quantileOwners {
 		require.NotSame(t, m, owner, "retained owner for %v", pair)
 	}

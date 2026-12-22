@@ -189,7 +189,7 @@ func testPartitionExpiry(t *testing.T) {
 func testFamilyExpiry(t *testing.T, expiring string) {
 	m := NewMonitorWithClients(nil, "source", nil, "family", 1, time.Hour, 5*time.Second, false)
 	clock := useQuantileClock(m)
-	t.Cleanup(m.retireQuantiles)
+	t.Cleanup(m.retireGauges)
 	_, counts := gatherMeasurements(t)
 	windows := map[string]*stats.Stats{
 		ackMetric: m.producerAckStats[0], p2bMetric: m.p2bStats[0],
@@ -222,9 +222,9 @@ func testFamilyExpiry(t *testing.T, expiring string) {
 			requireMeasurements(t, remaining, counts)
 		}
 	}
-	quantilesMu.Lock()
+	gaugesMu.Lock()
 	owners := len(quantileOwners)
-	quantilesMu.Unlock()
+	gaugesMu.Unlock()
 	require.Equal(t, 3, owners)
 
 	clock.advance(t, time.Second)

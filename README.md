@@ -1,6 +1,6 @@
 # kmon
 
-A Kafka monitoring tool written in Go to provide insights into Kafka cluster performance and behavior.
+A Kafka monitoring tool written in Go to provide insights into Kafka cluster performance and behavior. See the [architecture overview](docs/architecture/kmon/overview.md) for how kmon manages topics, sends probes and exports measurements.
 
 ## Topic ownership and recovery
 
@@ -47,6 +47,31 @@ For an already running monitor with stable topology, reachable partitions can co
 Check `kmon_consume_message_failure_count` rates alongside those changes. Overload and ordinary producer errors can also raise produce failures.
 
 In ordinary mode, you can compare a partition's latency history for the same broker across topics kmon creates under the numeric ordering rule with identical broker IDs. Adding, removing or substituting IDs can change the mapping even if the broker count stays the same. External placement, reassignment or adoption can also change it with the same IDs. Check Kafka's actual partition assignments for the periods you compare before attributing history to a broker. Mirror mode combines all sources under `partition="0"`, so it cannot isolate a stalled source.
+
+### Alerting on stalled consumption
+
+Two gauges on `/metrics` stay visible when latency windows expire.
+
+| Gauge | Meaning |
+| --- | --- |
+| `kmon_partition_active` | 1 for each partition the running monitor expects to sample, including during warmup and outages. |
+| `kmon_last_successful_consume_timestamp_seconds` | Latest local poll time of an eligible probe in Unix seconds, or 0 until the first eligible consumption. |
+
+Both gauges use only the `partition` label. In mirror mode, progress from any source updates the single series at `partition="0"`. Warmup records, failed probes and fetch errors never advance the timestamp. A record received before acknowledgement counts only after timely producer success and retains its original poll time.
+
+This example Prometheus rule detects a stall even after the latency gauges disappear.
+
+```yaml
+- alert: KmonConsumptionStalled
+  expr: |
+    (time() - kmon_last_successful_consume_timestamp_seconds > 30)
+    and on (job, instance, partition) (kmon_partition_active == 1)
+  for: 30s
+```
+
+The initial zero makes the condition true immediately. The 30-second hold allows time for warmup and the first successful scrape. After a success, a stall must last about 60 seconds to fire, plus any evaluation delay. Adjust both durations for the sampling and scrape intervals and any expected mirror delay.
+
+Stopping or withdrawing a monitor removes both gauges. A replacement starts at zero. Renewing only the mirror consumer preserves the timestamp. Alert separately on failed scrapes and prolonged periods with no active partitions during repair.
 
 ### How capacity and recovery work
 

@@ -31,7 +31,7 @@ type Monitor struct {
 	sampleFrequency  time.Duration
 	isMirror         bool
 	clock            monitorClock
-	quantilesRetired bool // Protected by quantilesMu, permanent once set.
+	gaugesRetired    bool // Protected by gaugesMu, permanent once set.
 
 	incident        atomic.Pointer[staleIncident]
 	incidentLogger  *log.Logger

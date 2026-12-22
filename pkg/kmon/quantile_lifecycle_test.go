@@ -30,7 +30,7 @@ func standaloneQuantiles(t *testing.T) (*monitorHarness, *manualClock, *controll
 	client := newProbeClient()
 	client.holdCallbacks()
 	m := NewMonitorWithClients(client, "source", client, "standalone", 1, time.Hour, time.Minute, false)
-	t.Cleanup(m.retireQuantiles)
+	t.Cleanup(m.retireGauges)
 	warming, timer := controlWarmup(t, m)
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &monitorHarness{
@@ -184,15 +184,15 @@ func testQuantileOwnership(t *testing.T) {
 	remaining := latencyGauges{}
 	remaining.pair(ackMetric, "0", 23, 24)
 	requireMeasurements(t, remaining, counts)
-	first.retireQuantiles()
+	first.retireGauges()
 	first.refreshQuantiles(context.Background())
 	requireMeasurements(t, remaining, counts)
 
 	stopSecond()
 	requireRetired(t, second)
 	requireMeasurements(t, latencyGauges{}, counts)
-	quantilesMu.Lock()
-	defer quantilesMu.Unlock()
+	gaugesMu.Lock()
+	defer gaugesMu.Unlock()
 	require.Empty(t, quantileOwners)
 }
 
@@ -250,6 +250,7 @@ func installQuantiles(t *testing.T, k *KMon, id string, partitions int, pause *p
 	k.doneReconcilingCallback(partitions)
 	require.Same(t, h.m, k.currentMonitor())
 	require.Equal(t, 3*time.Second, await(t, warming))
+	requireFreshness(t, make([]float64, partitions)...)
 	requireMeasurements(t, latencyGauges{}, counts)
 	for p, probe := range client.takeProbes(t, partitions) {
 		probe.complete(&probe.record, kgo.ErrMaxBuffered)
@@ -339,6 +340,7 @@ func testQuantileHandoff(t *testing.T, nextPartitions int) {
 		k.changeDetectedCallback()
 	}()
 	require.Nil(t, await(t, beforeCancel))
+	requireFreshness(t)
 	requireMeasurements(t, latencyGauges{}, counts)
 	requireRetired(t, a.m)
 	allowCancel()
@@ -364,13 +366,14 @@ func testQuantileHandoff(t *testing.T, nextPartitions int) {
 	requireMeasurements(t, want, counts)
 	a.m.commitQuantiles(live, ProducerAckLatencyQuantile, "0", nil, false)
 	requireMeasurements(t, want, counts)
-	a.m.retireQuantiles()
+	a.m.retireGauges()
 	requireMeasurements(t, want, counts)
 
 	b.clock.advance(t, 6*time.Second)
 	b.publish(t, 50, counts)
 	cancel()
 	await(t, b.closing)
+	requireFreshness(t)
 	await(t, b.ticker.stopped)
 	require.Same(t, b.m, k.currentMonitor())
 	requireRetired(t, b.m)
@@ -397,6 +400,7 @@ func testQuantilePreStartWithdrawal(t *testing.T) {
 	requireRetired(t, h.monitor)
 	done := h.start(t)
 	await(t, h.warming)
+	requireFreshness(t)
 	probe := await(t, h.producer.probes)
 	probe.complete(&probe.record, nil)
 	counts[counterSeries{producedMetric, "0"}]++

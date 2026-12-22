@@ -11,7 +11,7 @@ A `pkg/kmon.Monitor` owns one UUID, a fixed number of physical partitions, its c
 | Operation | Contract |
 | --- | --- |
 | `Start(ctx)` | Single use. Own startup, sampling, consumption, quantile updates and teardown. |
-| `startPublishing(parent)` | Initialize one worker per physical partition. Return the stop and join operation also used by deterministic tests. |
+| `startPublishing(parent)` | Initialize [freshness gauges](measurements.md#consumption-freshness) per measurement index before launching one worker per physical partition. Return the stop and join operation also used by deterministic tests. |
 | `publishProbeBatch(ctx)` | Visit 0 through P - 1 once each while live. Return when admission decisions are complete. |
 | `publishProbe(ctx, partition)` | Reserve and enqueue one attempt or reject it immediately. |
 | `publishLoop`, `submitProbe` | Dequeue in order. Submit live records and continue as soon as the call returns. |
@@ -66,6 +66,6 @@ Stop the hook and cancel its child on a terminal decision. Register work before 
 
 ### Stop
 
-Stop admission and tickers, mark stopping under the lock and settle all pending work. Count already due expirations once and abandon other unfinished attempts without fabricating failures. Cancel child work. Workers leave waits and blocked calls through their contexts. Consumer cancellation interrupts polling and backoff. Join workers, deadline handlers, consumer and quantile loop without the state lock.
+Stop admission and tickers, mark stopping under the lock and settle all pending work. Count already due expirations once and abandon other unfinished attempts without fabricating failures. Cancel child work and [retire all owned gauges](monitor-lifecycle.md) before waiting for workers. Workers leave waits and blocked calls through their contexts. Consumer cancellation interrupts polling and backoff. Join workers, deadline handlers, consumer and quantile loop without the state lock.
 
 Close the producer once and any distinct remaining consumer once after the join. Do not wait for withheld callbacks before close. A callback during close or after return sees stopping and cannot change measurements or release reused slots. Clear publishers, queues, correlations and parent bookkeeping under the lock. Retain the immutable identity and statistics map structure for safe observation. A replacement has its own state.
