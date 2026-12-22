@@ -31,6 +31,7 @@ type Monitor struct {
 	sampleFrequency  time.Duration
 	isMirror         bool
 	clock            monitorClock
+	quantilesRetired bool // Protected by quantilesMu, permanent once set.
 
 	incident        atomic.Pointer[staleIncident]
 	incidentLogger  *log.Logger
@@ -48,9 +49,10 @@ type Monitor struct {
 }
 
 type monitorClock struct {
-	now         func() time.Time
-	warmupTimer func(time.Duration) *time.Timer
-	schedule    func(context.Context, time.Time, func()) (context.Context, context.CancelFunc, func() bool)
+	now            func() time.Time
+	warmupTimer    func(time.Duration) *time.Timer
+	quantileTicker func(time.Duration) (<-chan time.Time, func())
+	schedule       func(context.Context, time.Time, func()) (context.Context, context.CancelFunc, func() bool)
 }
 
 func scheduleDeadline(parent context.Context, deadline time.Time, notify func()) (context.Context, context.CancelFunc, func() bool) {
@@ -80,7 +82,15 @@ func newMonitorWithClients(producerClient clients.KgoClient, producerTopic strin
 		partitionLimit:  probePartitionLimit(partitions, capacity),
 		sampleFrequency: sampleFrequency,
 		isMirror:        isMirror,
-		clock:           monitorClock{now: time.Now, warmupTimer: time.NewTimer, schedule: scheduleDeadline},
+		clock: monitorClock{
+			now:         time.Now,
+			warmupTimer: time.NewTimer,
+			quantileTicker: func(d time.Duration) (<-chan time.Time, func()) {
+				ticker := time.NewTicker(d)
+				return ticker.C, ticker.Stop
+			},
+			schedule: scheduleDeadline,
+		},
 	}
 	if !isMirror {
 		m.consumerTopic = producerTopic
