@@ -29,16 +29,82 @@ Failed probes add no latency samples. kmon ignores late copies while a failed su
 
 ## Testing
 
+Run these commands from the repository root in the same shell. Use the module's Go toolchain for both Go and Make.
+
+```sh
+export GOTOOLCHAIN=go1.23.8
+```
+
+### Everyday tests (no Kafka required)
+
 ```sh
 # Sustained outage and five-slot recovery regressions (no Kafka required)
 go test -count=1 -v -run '^(TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon
 
 # Unit tests (no Kafka required)
 make unit_tests
+```
 
-# Full suite – requires Kafka
+### Full integration suite
+
+**These tests create and delete real topics.** Use only a ready, exclusively owned three-broker `confluentinc/cp-kafka:7.8.0` cluster with reachable advertised listeners and topic creation and deletion enabled. Never use a shared listener or stop someone else's cluster.
+
+For a dedicated repository Compose deployment, run `make start_kafka` before testing. Compose advertises `localhost:10000` through `localhost:10002`. Run `unset KMON_TEST_BROKERS` to use the default seed `localhost:10000`.
+
+For another isolated cluster, set a comma-separated list of advertised `host:port` seeds. Use decimal ports from 1 to 65535 and bracket IPv6 addresses (for example, `[::1]:24000`). An explicitly empty value or malformed entry fails the test. The override affects only tests and requires no source or production configuration changes. A failed connection never falls back to the default.
+
+```sh
+# Only for an isolated cluster advertising these ports
+export KMON_TEST_BROKERS=localhost:24000,localhost:24001,localhost:24002
+```
+
+Confirm responses from all three brokers and an elected controller before testing. For the owned Compose cluster, use the following commands. Use equivalent checks on any other deployment.
+
+```sh
+docker compose exec -T kafka1 kafka-broker-api-versions --bootstrap-server kafka1:9092
+docker compose exec -T kafka1 kafka-metadata-quorum --bootstrap-server kafka1:9092 describe --status
+```
+
+`make all_tests` inherits the broker override and runs formatting, lint, compilation and the full tagged suite. Run it once as an untimed workflow check before measuring.
+
+```sh
 make all_tests
 ```
+
+Each parallel case owns a fresh `kmon-it-<case>-<uuid>` topic per invocation. The mirror case uses its own topic for both clients. Cleanup stops the case's work before deleting its exact topic and checking absence. Never delete by prefix.
+
+#### After every run
+
+Confirm in the verbose output that all ordinary tests and the [five live cases](docs/architecture/kmon/modules/integration-tests.md) passed. Any skip, race report, panic, timeout or nonzero exit invalidates the run. Match each of the five distinct logged topic names to a cleanup confirmation and verify that none appear in a read-only listing on the same cluster.
+
+```sh
+# Owned Compose cluster only. Use the equivalent listing on other deployments.
+docker compose exec -T kafka1 kafka-topics --bootstrap-server kafka1:9092 --list
+```
+
+### Full-binary acceptance
+
+Keep the same cluster running throughout. Apply the [after-run checks](#after-every-run) to `make all_tests` and each binary invocation. Record the host, CPU, OS and architecture (reference platform `darwin/arm64`), Go and lint versions, parallelism, broker setup and readiness. Retain verbose output, exit statuses and cleanup results outside the checkout. Exclude cluster startup, compilation, external listings and teardown from timing.
+
+Build once in a private temporary directory outside the checkout. Run the **timed line three times sequentially** as fresh processes with the same binary, flags and environment.
+
+```sh
+export TMPDIR="$(mktemp -d)"
+go test -c -tags integration -cover -o "$TMPDIR/kmon.test" ./pkg/kmon
+
+/usr/bin/time -p "$TMPDIR/kmon.test" -test.v -test.count=1 -test.parallel=5 -test.timeout=2m
+```
+
+Record all three `real` times in order, including setup, ordinary tests, waits and cleanup. Sort a copy and take the middle value. The **median must be at most 25 seconds**. Keep slow and failed attempts. Never filter tests, use cached results, add case durations or mix builds.
+
+Build the race binary once, then run the **last line twice sequentially** as fresh processes. Record each result separately from the median.
+
+```sh
+go test -c -race -tags integration -o "$TMPDIR/kmon-race.test" ./pkg/kmon
+"$TMPDIR/kmon-race.test" -test.v -test.count=1 -test.parallel=5 -test.timeout=2m
+```
+
+After all checks, use `make stop_kafka` only for a dedicated repository Compose cluster started for this run.
 
 ## Kafka Cluster Management
 
