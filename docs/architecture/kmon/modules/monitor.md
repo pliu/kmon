@@ -6,13 +6,13 @@ A `pkg/kmon.Monitor` owns one UUID, a fixed number of physical partitions, its c
 
 ## Interface
 
-`NewMonitorFromConfig(cfg, partitions)` builds the [clients](kafka.md), chooses a UUID with `uuid.NewString` and converts the sampling period and statistics window to durations. `NewMonitorWithClients` accepts producer, producer topic, consumer, UUID, physical count, period, window and mirror flag. The private `newMonitorWithClients` also accepts the capacity override. Keep the public signatures. Supply private recovery dependencies before launch. An injected client need only honor the existing cancellation and capacity contract.
+`NewMonitorFromConfig(cfg, partitions)` first validates the [configuration](process.md#configuration-contract), including the source topic even in mirror mode. It builds the [clients](kafka.md), chooses a UUID with `uuid.NewString` and converts the sampling period and statistics window to durations. `NewMonitorWithClients` accepts producer, producer topic, consumer, UUID, physical count, period, window and mirror flag. The private `newMonitorWithClients` also accepts the capacity override. Keep the public signatures. Supply private recovery dependencies before launch. An injected client need only honor the existing cancellation and capacity contract.
 
 | Operation | Contract |
 | --- | --- |
 | `Start(ctx)` | Single use. Own startup, sampling, consumption, quantile updates and teardown. |
 | `startPublishing(parent)` | Initialize [freshness gauges](measurements.md#consumption-freshness) per measurement index before launching one worker per physical partition. Return the stop and join operation also used by deterministic tests. |
-| `publishProbeBatch(ctx)` | Visit 0 through P - 1 once each while live. Return when admission decisions are complete. |
+| `publishProbeBatch(ctx)` | Visit 0 through P - 1 once each while live, including a partition confirmed offline at installation. Return when admission decisions are complete. |
 | `publishProbe(ctx, partition)` | Reserve and enqueue one attempt or reject it immediately. |
 | `publishLoop`, `submitProbe` | Dequeue in order. Submit live records and continue as soon as the call returns. |
 | `checkProbeLocked`, `finishProbeLocked`, `completeProbe`, `releaseLocked` | Decide cancellation, deadline and completion and independently return the original reservation. |
@@ -45,6 +45,16 @@ Each `partitionPublisher` has a FIFO channel of capacity L, a pending set keyed 
 2. Launch the consumer, quantile loop and sample ticker. Publish a new batch on every observed tick. Never replay missed ticks. A consumer pause or early manager check does not hold the sampler.
 3. Check cancellation at each admission. At capacity count one produce failure and allocate no record, timer or submission. Otherwise reserve under the lock, set a deadline of admission plus **five seconds**, track the attempt and install its cancellation hook before making it available. Enqueue without blocking. A failed enqueue counts one failure and releases the slot and hook.
 4. Recheck eligibility at dequeue. Skip expired or abandoned work and return its reservation. For live work register the actual send instant and unique wire timestamp under the lock, then submit the UUID key and decimal value using the attempt context. Queue time counts toward the deadline. The callback captures the attempt and may run before Produce returns.
+
+### Failure classification
+
+Item 5 changes accounting at the existing decisions in `publisher.go`. Pass a private, fixed cause alongside the failed outcome to `finishProbeLocked` and on to `recordProduceFailure(target, cause)`. The reservation check calls the same recorder directly. Require exactly one valid cause for failure and none for success or abandonment. Keep `probeFailed` as the outcome so `unregister` and failed history keep working. Do not infer cause from the callback error string or the state at release.
+
+* A full reservation set or rejected nonblocking enqueue is `local_rejection`. Neither reaches Produce. Preserve the enqueue cleanup and the allocation-free capacity decision with respect to probe state.
+* A due deadline detected by the hook, dequeue, fetch, callback or stop is `expiration`. A late callback reporting an error still loses to expiry. A pending attempt cancelled before it is due is abandoned.
+* A first non-nil callback error while live and strictly before the deadline is `callback_error`, including an inline rejection from the Kafka client or a client-reported timeout. Preserve the captured target regardless of returned record contents.
+
+The [two counter increments](measurements.md#produce-failure-causes) belong to the original terminal decision under `Monitor.mu`. Keep the hook, release, failed history and duplicate suppression separate from counting. The [capacity policy](kafka.md#producer-limits) and time budget do not change.
 
 ### One decision and one release
 

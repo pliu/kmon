@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Provide isolated topics, client ownership, bounded observations and reliable cleanup for [every live case](integration-tests.md). Keep test work out of production timing and avoid shared metrics as readiness signals. Fail with the last useful evidence when Kafka or a monitor stops making progress.
+Provide isolated topics, client ownership, bounded observations and reliable cleanup for the eight parallel [live cases](integration-tests.md) and a separate restart exercise. The standard deadlines and parallelism apply to the eight cases. Keep test work out of production timing and avoid shared metrics as readiness signals. Fail with the last useful evidence when Kafka or a monitor stops making progress.
 
 ## Interface
 
@@ -25,8 +25,8 @@ Use events solely for observation. Keep callbacks short, copy immutable values a
 
 ### Setup and ownership
 
-1. Call `t.Parallel()` at the top of each live test before allocating resources or starting deadlines. Sequential global-delta tests finish before parallel live work resumes. Set a **60-second** work deadline and register cleanup as resources are acquired.
-2. Use the same seeds for every client, including KMon, the external admin, relay and mirror clients. The fixture admin uses `kgo.RequestRetries(0)`. Verify three distinct nonnegative broker IDs and an elected controller via `BrokerMetadata`. Require confirmed initial absence of every reserved name with auto-creation off. A collision fails and remains unowned.
+1. Call `t.Parallel()` at the top of each healthy-suite live test before allocating resources or starting deadlines. Sequential global-delta tests finish before parallel live work resumes. Set a **60-second** work deadline and register cleanup as resources are acquired.
+2. In the eight healthy cases use the same seeds for every client, including KMon, the external admin, relay and mirror clients. The fixture admin uses `kgo.RequestRetries(0)`. Verify three distinct nonnegative broker IDs and an elected controller via `BrokerMetadata`. Require confirmed initial absence of every reserved name with auto-creation off. A collision fails and remains unowned.
 3. Mark a reserved managed name owned immediately before launching KMon or invoking direct reconciliation. For initial fixture creations, arm ownership before the request to cover possibly committed writes. Disarm on a definite initial `TopicAlreadyExists`. Keep ownership across deliberate deletion and recreation of an owned topic. Never use a prefix as a deletion target.
 4. Retain one wrapper per case around `KMon.Start` or `Monitor.Start`. Signal return immediately and fail if it precedes requested shutdown. For KMon close the final done signal only after `Start` returns and `monitorWG.Wait` joins every launch. Arrange deterministic close for direct managers and every auxiliary producer or reader. Register ownership before any assertion can fail.
 5. Use the independent admin for fault operations and observations. For controlled recreations, `withFaultGuard` polls `TryLock` against the mutation deadline. Arrange deferred unlock before polling so cancellation after acquisition also releases it. Never hold the guard while waiting for recovery, shutting down or cleaning up.
@@ -53,7 +53,7 @@ Report test, phase, exact names, elapsed time, deadline, target, last usable obs
 
 ### Metadata and mutations
 
-Use fresh single-name reads and check the request, named response, topic and all partition errors. Only named `kerr.UnknownTopicOrPartition` with no contradictory data confirms absence. Reject missing or malformed responses. Presence on the reference cluster requires nonzero topic ID, contiguous expected keys from zero, nonnegative leaders and expected replica count on every partition. A metadata read can miss a transient absence during automatic recreation. Use the checked delete acknowledgement plus the new ID for that fault.
+Use fresh single-name reads and check the request, named response, topic and all partition errors. Only named `kerr.UnknownTopicOrPartition` with no contradictory data confirms absence. Reject missing or malformed responses. Healthy-suite presence on the reference cluster requires nonzero topic ID, contiguous expected keys from zero, nonnegative leaders and expected replica count on every partition. A metadata read can miss a transient absence during automatic recreation. Use the checked delete acknowledgement plus the new ID for that fault.
 
 Retry propagation mismatches, missing leaders, child read timeouts, transient dial and retriable broker or Kafka errors within the deadline. Authorization, invalid configuration and malformed replies are terminal. Preserve a structural monitor failure even alongside a retriable metadata error. For mutations use checked single-topic `CreateTopic` and `DeleteTopic` results. With plural responses check request, exact entries and individual errors. An intentional deletion must succeed. Accept missing on idempotent cleanup. Retry only a definite `TopicAlreadyExists` during propagation after a deliberate deletion of an owned name. Require successful external creation and metadata proof. An ambiguous write fails the test and leaves cleanup armed.
 
@@ -64,6 +64,18 @@ Bracket each KMon metadata and statistics observation with two `currentMonitor()
 For ordinary readiness require positive lengths everywhere in one observation. Zero milliseconds is valid. The original service case's intermediate replacement needs only structure and identity. For growth, freeze the **first complete positive vector** of the intended recovered instance. Require a later complete vector with **every** entry strictly greater than its corresponding frozen value. Keep a fixed baseline until success. Require the same pointer, UUID, Kafka identities and expected structure for both. Reject a second installation, even if the observer missed it between polls. The 60-second window spans the measured recovery. No combining different instances, partial observations, process counters or old quantile values.
 
 Extend the tagged stub tests for multi-name ownership, deadlines anchored before setup completes, missing errors, stale or extra installations, unchanged one-family counts, mixed snapshots, malformed maps and wrong exact IDs. Retain seed, retry, collision, timeout, guard-release and cleanup-order coverage.
+
+### Separate restart observer
+
+The [restart exercise](integration-tests.md#healthy-and-degraded-restarts) runs alone under an additional `brokeroutage` build constraint. Only the live driver needs this extra tag. Keep `topicError`, `topicReady`, `waitGrowth` and the eight healthy cases strict. Add test-only observation in `pkg/kmon` with no new process metric or debug endpoint. The test can use the default registry for the separate active, freshness, delivery and broker checks because no other service is running in that test process. Snapshot cumulative counters at each restart and compare deltas. Do not infer sample counts from those counters.
+
+Reuse naming, ownership, admin, deadlines and cleanup helpers with a separate parent work limit of three minutes. Keep the admin and owned topic alive across launches. For each launch use a fresh service, context, event recorder, return channel and join barrier. Cancel and join the preceding service before starting the next. Do not reuse a cancelled fixture work context. Retain all owners for cleanup if setup fails halfway through.
+
+For the outage only, use an independent named admin read that accepts the specific lost-leader evidence for the expected partition. Do not call the production validator to determine test success. Require the original ID, name, keys, same sole replica per partition and both other leaders available on their assigned brokers. Reject other errors or layout changes. Cross-check the full listing at the phase boundaries. Bracket reads and `observeMonitor` with pointer loads and check the event recorder. Never hold the manager mutex while observing progress.
+
+Define three complete timestamped samples A, B and C on the same installation. Each sample contains the exact four maps and all three keys. Require all eight healthy lengths positive at A. Freeze A until every healthy length is strictly larger at B, then freeze B until all eight grow again at C. An unchanged entry blocks advancement. All four lengths on the offline partition stay zero. Do not require the existing all-partitions `samplesReady` flag while down. After restoration use the standard all-twelve growth predicate with the same installation. Record all three complete vectors.
+
+Put the pure growth predicate and its scripted tests under the ordinary `integration` tag so the full suite runs them. Exercise the observer with tagged fakes for a middle missing leader, one flat family, one healthy peer only, a nonempty offline window, wrong ID or broker, changing UUID, missed installation, late third vector and restoration timeout. Keep fake tests independent of Docker.
 
 ### Cleanup on every exit
 

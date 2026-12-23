@@ -2,11 +2,11 @@
 
 ## Responsibility
 
-A confirmed withdrawal removes all latency and freshness gauges still owned by the outgoing monitor before the service exposes a nil pointer. Standalone stop and root cancellation also retire gauges. A successor can start while earlier clients are still closing, even if the partition count shrinks.
+A confirmed withdrawal removes all latency, freshness and broker information gauges still owned by the outgoing monitor before the service exposes a nil pointer. Standalone stop and root cancellation also retire gauges. A successor can start while earlier clients are still closing, even if the partition count shrinks.
 
 ## Interface
 
-Keep `KMon.currentMonitor()`, the reconciliation callbacks, monitor constructors and `Monitor.Start(ctx)` unchanged. The following private state and operations already exist in `pkg/kmon`.
+Keep `KMon.currentMonitor()`, the two lifecycle callback signatures, monitor constructors and `Monitor.Start(ctx)` unchanged. Extend the existing guard in `pkg/kmon/metrics.go` for items 3 and 6.
 
 | Element | Contract |
 | --- | --- |
@@ -16,7 +16,9 @@ Keep `KMon.currentMonitor()`, the reconciliation callbacks, monitor constructors
 | `startFreshness` and `freshnessOwners` | Before launching workers, claim both freshness gauges for every measurement label under `gaugesMu`. The latest monitor to start owns each label. |
 | `commitQuantiles` | Accept context, vector, partition label, ordered values and availability. Serialize eligibility, both child operations and ownership together. |
 | `deleteQuantilesLocked` | With the mutex held, delete both children and forget the entry only when the receiver still owns the pair. |
-| `retireGauges()` | Synchronously disable this monitor's future commits and clear its remaining latency and freshness gauges. Safe to repeat and safe before the first refresh. |
+| Presence owner (item 3) | A private monitor pointer under `gaugesMu` identifies the publisher of the process gauge. A standalone monitor does not claim it. |
+| Placement owners (item 6) | Track the current owner and decimal broker label per physical partition under `gaugesMu`. Use one new `GaugeVec` for [assignment information](measurements.md#broker-attribution). |
+| `retireGauges()` | Synchronously disable this monitor's future commits and clear its remaining gauges, including presence and placement. Safe to repeat and safe before the first refresh. |
 
 Ownership uses monitor pointer identity. Even when the same broker always receives a particular partition, successive monitors still have separate lifetimes and samples.
 
@@ -41,24 +43,32 @@ sequenceDiagram
 
 **Managed withdrawal.** `TopicManager.reconcileMu` serializes callbacks. `KMon.changeDetectedCallback` loads the outgoing pointer, retires it if present and stores nil in the atomic pointer. It then cancels the child if present and clears `monitorCancelFunc`. Initial provisioning with no monitor is harmless. No client join or Kafka operation occurs inside retirement.
 
-**Installation.** `doneReconcilingCallback(count)` constructs the monitor from the configuration snapshot, preserving fatal error handling. It wires the incident wake, creates a child context, registers `monitorWG`, calls the optional prelaunch observer, publishes the pointer and launches `Start` asynchronously on the captured instance. A monitor withdrawn before its goroutine runs stays retired. The new UUID and windows are independent of broker placement.
+**Installation.** `doneReconcilingCallback(count)` constructs the monitor from the configuration snapshot, preserving fatal error handling. It wires the incident wake, creates a child context, registers `monitorWG`, calls the optional prelaunch observer, publishes the pointer and launches `Start` asynchronously on the captured instance. As part of pointer publication and before launching, claim presence and set it to 1 under `gaugesMu` for a live, non-retired owner. A monitor withdrawn before its goroutine runs stays retired. The new UUID and windows are independent of broker placement.
 
-**Stop without withdrawal.** `Monitor.Start` defers the stop closure from `startPublishing` in `publisher.go`. Under `Monitor.mu`, mark stopping and settle pending attempts using existing deadline rules. Release the mutex, cancel child work and retire gauges before `m.work.Wait()`. Join workers, close each distinct client once and clear correlation and publisher state. This covers early returns, warmup, active polling and root shutdown. Root cancellation alone need not clear the service pointer.
+**Stop without withdrawal.** `Monitor.Start` defers the stop closure from `startPublishing` in `publisher.go`. Under `Monitor.mu`, mark stopping and settle pending attempts using existing deadline rules. Release the mutex, cancel child work and retire gauges before `m.work.Wait()`. Join workers, close each distinct client once and clear correlation and publisher state. This covers early returns, warmup, active polling and root shutdown. Root cancellation alone need not clear the service pointer. Also retire the last published owner when `KMon.Start` returns, after callbacks have stopped. This is idempotent with the worker stop and covers cancellation before launch.
 
 ## Behavior
 
 ### Freshness
 
-At startup each measurement index gets an active gauge of 1 and a fresh timestamp child initialized to zero. The monitor detaches any previous timestamp child for that label before caching its own handle. Under `Monitor.mu`, eligible [observations](measurements.md#consumption-freshness) update that handle directly. Delayed work on a detached handle cannot republish the series or change a successor's timestamp. The same monitor keeps its handles through window expiry and mirror subscription renewal.
+At startup each measurement index gets an active gauge of 1 and a fresh timestamp child initialized to zero. The monitor detaches any previous timestamp child for that label before caching its own handle. Under `Monitor.mu`, eligible [observations](measurements.md#consumption-freshness) update that handle directly. Delayed work on a detached handle cannot republish the series or change a successor's timestamp. The same monitor keeps its handles through window expiry and mirror subscription renewal. Its [readiness maximum](process.md#readiness) is private to that instance and starts unset. A late update on a retired instance cannot make a successor ready.
 
 ### Quantiles
 
 Compute percentiles outside `gaugesMu`. At commit, hold it across the retirement and `ctx.Err()` checks, vector mutations and ownership change. A retired or cancelled writer discards both populated and empty results. A live populated result sets both children and takes ownership. A live empty result can delete only the receiver's pair. Independent live monitors that share a label preserve the last populated writer's values until another live writer publishes or the owner clears them.
 
+### Broker mapping
+
+On a [confirmed placement notification](service.md#monitor-handoff-and-shutdown), KMon captures its current monitor. Build the desired map from the immutable snapshot outside the gauge lock. Require the expected physical count. A normal partition with one valid replica contributes its actual broker ID. Index zero is an ordinary physical target in normal mode. A mirror, a standalone monitor with no confirmed layout and a multi-replica partition have no attributable broker.
+
+With `gaugesMu` held, check that the root is live and the same current owner is published and unretired. Discard a late notification. Delete old children by both label values before exposing changed ones. Remove any of this owner's entries missing from the desired map, including those that became ambiguous. For each confirmed pair set the gauge to 1 and record ownership. Equal pairs need no churn. Use fresh handles after deletion. A delayed old retirement may remove only entries it owns. Never call a creating accessor to test existence.
+
+The manager serializes notifications and withdrawal. Computation is linear in the layout and owned entries, only on confirmation. No locks or lookups are added to polling, acknowledgements or probe admission. A failed or identity-only check does not partially publish a new mapping. A later full check can change the mapping under the same UUID without disturbing samples or freshness.
+
 ### Retirement
 
-Retirement holds the same mutex while marking the monitor retired and scanning both ownership maps. It removes only entries still owned by that pointer, including partitions absent from the successor. A commit that finishes first is covered by cleanup. A later commit sees the permanent flag, even if cancellation is delayed. Repeated retirement has no effect. The scan needs neither the successor's count nor `m.measurements`, which becomes nil during teardown.
+Retirement holds the same mutex while marking the monitor retired and scanning the ownership maps. Clear the process presence gauge to 0 only if this monitor owns it. Drop the owner pointer and keep the collector registered. Remove only vector entries still owned by that monitor, including partitions absent from the successor. A commit that finishes first is covered by cleanup. A later commit sees the permanent flag, even if cancellation is delayed. Repeated retirement has no effect. The scan needs neither the successor's count nor `m.measurements`, which becomes nil during teardown.
 
-Keep the mutex off probe, fetch, counter and deadline paths. Only freshness initialization, quantile commits and retirement need this lock. The manager can enter retirement under `reconcileMu`. While holding `gaugesMu`, never acquire `Monitor.mu`, a statistics lock or `reconcileMu`, wait for workers, cancel contexts or call Kafka. Prometheus uses its own synchronization for collection.
+Keep the mutex off probe, fetch, counter and deadline paths. In addition to existing commits, initialization and retirement, use this lock for presence, placement changes and the short readiness retirement check. The manager can enter retirement under `reconcileMu`. While holding `gaugesMu`, never acquire `Monitor.mu`, a statistics lock or `reconcileMu`, wait for workers, cancel contexts or call Kafka. Prometheus uses its own synchronization for collection.
 
-An unchanged reconciliation, uncertain metadata before withdrawal, temporary broker outage or mirror consumer renewal keeps the current monitor. A failed repair after withdrawal leaves the outgoing gauges absent across retries. Neither expiry nor retirement deletes, resets or preinitializes any of the four counter vectors, including labels for removed partitions.
+An unchanged reconciliation, uncertain metadata before withdrawal, temporary broker outage or mirror consumer renewal keeps the current monitor. A failed repair after withdrawal leaves the outgoing gauges absent across retries. Expiry and retirement leave the four existing message counters and the new failure cause counters cumulative, including removed partition labels. They also preserve process reconciliation history.
