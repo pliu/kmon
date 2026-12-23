@@ -243,6 +243,15 @@ func (a *liveRestart) progress(t *testing.T, layout restartLayout, start time.Ti
 		n := len(g.samples)
 		firstFailure := g.firstFailure
 		done, err := g.add(s)
+		if down && done {
+			present := gatherProcessMetrics(t).present
+			fresh := a.k.Ready()
+			elapsed := time.Since(start)
+			t.Logf("degraded restart elapsed=%s monitor_present=%v ready=%t", elapsed, present, fresh)
+			require.Equal(t, 1.0, present)
+			require.True(t, fresh)
+			require.Less(t, elapsed, budget)
+		}
 		if down && (firstFailure != g.firstFailure || done) {
 			t.Logf("offline partition=%d at=%s elapsed=%s deltas and gauges=%+v", stoppedPartition, s.at, s.at.Sub(start), metrics)
 		}

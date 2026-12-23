@@ -99,6 +99,21 @@ Three unlabelled process metrics start at zero and are available on `/metrics` e
 - `increase(kmon_reconciliation_failures_total[5m])` shows failed reconciliation passes over the last five minutes. Each failed pass counts once, regardless of retries within it. A check can fail while the current monitor keeps sampling.
 - `kmon_last_successful_reconciliation_timestamp_seconds` is the Unix time of the last successful check. Zero means reconciliation has never succeeded. Scheduled checks are normally an hour apart. Successful checks update the timestamp even when nothing changes or a broker is offline.
 
+### Liveness and readiness
+
+Use **only `/healthz` for restarts**. Keep scraping `/metrics` during outages. All three endpoints share the metrics listener and read local state without making Kafka requests.
+
+| GET | Response |
+| --- | --- |
+| `/healthz` | 200 `ok` while HTTP is serving, even when Kafka is unreachable. |
+| `/ready` | 200 `ready` if any partition of the current monitor has fresh eligible consumption, otherwise 503 `not ready`. |
+| `/metrics` | Prometheus metrics, including while unready. |
+| `/` | 404 |
+
+Readiness starts at 503, stays there through warmup and returns to 503 on withdrawal or replacement until the new monitor consumes an eligible probe. Acknowledgements alone do not count. One fresh partition keeps the service ready even if other partitions stall or a reconciliation check fails. Keep the partition and missing-monitor alerts above. If all progress stops, readiness lapses while monitoring and retries continue. The next eligible poll restores readiness without a restart.
+
+The maximum gap since the latest eligible local poll is the greater of 30 seconds and three sample intervals, plus 30 seconds in mirror mode. Equality is fresh. At the default 100 ms interval the limits are 30 seconds ordinary and 60 seconds mirrored. At a 20-second interval they are 60 and 90 seconds. A delayed mirror copy can count when it arrives, but longer gaps in relay traffic can cause a 503. Renewing just the mirror consumer preserves the original poll time.
+
 ### How capacity and recovery work
 
 For `P` physical partitions (`P > 0`), the shared producer buffer holds `B = max(10000, P + 1)` records. Each partition can reserve up to `L = min(64, floor((B - 1) / P))` probes, including queued work, blocked submissions and records awaiting callbacks. The spare slot covers the time between a callback returning a reservation and Kafka freeing its buffer slot.
@@ -123,9 +138,9 @@ golangci-lint version
 
 ```sh
 # Process startup, serving failures and graceful shutdown
-go test -count=1 -run '^(TestProcess|TestServeLifecycle)$' .
+go test -count=1 -run '^(TestProcess|TestServeLifecycle|TestHealthHandlers)$' .
 go test -race -count=5 -run '^TestServeLifecycle$' .
-go test -race -count=20 -run '^(TestReconciliationMetrics|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
+go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadiness|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
 
 # Sustained outage and five-slot recovery regressions (no Kafka required)
 go test -count=1 -v -run '^(TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon
@@ -269,6 +284,8 @@ trap - EXIT INT TERM HUP
 ```
 
 Allow **40 seconds** from the stop signal for operator action and matching named and listed metadata. Only the degraded service omits the stopped seed. Its **15 seconds** start before construction and include retries and the real three-second warmup. Check vectors A, B and C for positive lengths followed by two increases in every family on both peers. The offline partition stays active with zero consumption timestamp, zero window lengths, no latency gauges, no delivery or consume successes and rising produce failures. The **30 seconds** from the restore signal include reaction and broker startup. Require all leaders back, advancing consume timestamps and two positive vectors with growth across all twelve lengths on the same outage monitor UUID and Kafka ID.
+
+Verify that the degraded monitor reports `monitor_present=1 ready=true` within the same 15 seconds while its healthy peers advance.
 
 Save the timestamped vectors, failures, lifecycle and cleanup output. On every exit restore the broker first and verify quorum, all three listeners and the original data directories. After a stop signal, cleanup requires three consecutive seconds of healthy observations within its 30-second check. Check the driver's confirmation of all three brokers, a live controller and the current partition leaders. If the probe topic disappeared, the driver reports the lost log as a failure and still waits for the brokers and controller once both metadata reads confirm absence.
 

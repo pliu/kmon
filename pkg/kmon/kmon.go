@@ -2,8 +2,10 @@ package kmon
 
 import (
 	"context"
+	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/phuslu/log"
 	"github.com/pliu/kmon/pkg/config"
@@ -57,6 +59,39 @@ func (k *KMon) Start() {
 
 func (k *KMon) currentMonitor() *Monitor {
 	return k.monitor.Load()
+}
+
+// Ready reports whether any partition of the current monitor has recent eligible consumption.
+func (k *KMon) Ready() bool {
+	m := k.currentMonitor()
+	if m == nil || k.rootCtx.Err() != nil {
+		return false
+	}
+	m.mu.Lock()
+	last, stopping := m.lastConsume, m.stopping
+	m.mu.Unlock()
+	if stopping || last.IsZero() {
+		return false
+	}
+
+	age := m.clock.now().Sub(last)
+	gaugesMu.Lock()
+	retired := m.gaugesRetired
+	gaugesMu.Unlock()
+	return !retired && k.currentMonitor() == m && k.rootCtx.Err() == nil &&
+		age >= 0 && age <= m.readinessWindow()
+}
+
+func (m *Monitor) readinessWindow() time.Duration {
+	const limit = time.Duration(math.MaxInt64)
+	var allowance time.Duration
+	if m.isMirror {
+		allowance = 30 * time.Second
+	}
+	if m.sampleFrequency > (limit-allowance)/3 {
+		return limit
+	}
+	return max(30*time.Second, 3*m.sampleFrequency) + allowance
 }
 
 func (k *KMon) activeIncident() *staleIncident {

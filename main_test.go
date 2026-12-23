@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -111,18 +113,82 @@ func seedConnections(t *testing.T, seed *net.TCPListener) int {
 	}
 }
 
-func get(url string) (string, error) {
-	client := http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(url)
+type httpResult struct {
+	path, body, contentType string
+	status                  int
+	err                     error
+}
+
+func request(base, path string) httpResult {
+	// Concurrent requests must leave no speculative idle dials at shutdown.
+	client := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get(base + path)
 	if err != nil {
-		return "", err
+		return httpResult{path: path, err: err}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err == nil && resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("GET %s: %s", url, resp.Status)
+	return httpResult{path, string(body), resp.Header.Get("Content-Type"), resp.StatusCode, err}
+}
+
+func get(url string) (string, error) {
+	r := request(url, "")
+	if r.err == nil && r.status != http.StatusOK {
+		r.err = fmt.Errorf("GET %s: %d", url, r.status)
 	}
-	return string(body), err
+	return r.body, r.err
+}
+
+func checkEndpoints(t *testing.T, base string, ready bool) string {
+	t.Helper()
+	paths := []string{"/healthz", "/ready", "/metrics", "/"}
+	results := make(chan httpResult, len(paths))
+	for _, path := range paths {
+		go func() { results <- request(base, path) }()
+	}
+	var metrics string
+	for range paths {
+		r := await(t, results)
+		require.NoError(t, r.err, r.path)
+		switch r.path {
+		case "/":
+			require.Equal(t, http.StatusNotFound, r.status)
+		case "/metrics":
+			require.Equal(t, http.StatusOK, r.status)
+			require.Contains(t, r.body, "go_goroutines ")
+			metrics = r.body
+		case "/healthz", "/ready":
+			require.Equal(t, "text/plain; charset=utf-8", r.contentType)
+			if r.path == "/healthz" {
+				require.Equal(t, http.StatusOK, r.status)
+				require.Equal(t, "ok", r.body)
+			} else if ready {
+				require.Equal(t, http.StatusOK, r.status)
+				require.Equal(t, "ready", r.body)
+			} else {
+				require.Equal(t, http.StatusServiceUnavailable, r.status)
+				require.Equal(t, "not ready", r.body)
+			}
+		}
+	}
+	return metrics
+}
+
+func TestHealthHandlers(t *testing.T) {
+	var ready atomic.Bool
+	var calls atomic.Int32
+	server := httptest.NewServer(monitoringMux(func() bool {
+		calls.Add(1)
+		return ready.Load()
+	}))
+	t.Cleanup(server.Close)
+	for _, fresh := range []bool{false, true, false, true} {
+		ready.Store(fresh)
+		for range 3 {
+			checkEndpoints(t, server.URL, fresh)
+		}
+		require.Equal(t, int32(3), calls.Swap(0))
+	}
 }
 
 func (p *childProcess) metricsPort(t *testing.T) string {
@@ -147,9 +213,7 @@ func (p *childProcess) stop(t *testing.T, sig os.Signal, port string) {
 // child or a label on one of the process metrics fails the check.
 func startupFailures(t *testing.T, port string) int {
 	t.Helper()
-	body, err := get("http://127.0.0.1:" + port + "/metrics")
-	require.NoError(t, err)
-	require.Contains(t, body, "go_goroutines ")
+	body := checkEndpoints(t, "http://127.0.0.1:"+port, false)
 	var samples []string
 	var failures int
 	for _, line := range strings.Split(body, "\n") {
@@ -157,6 +221,7 @@ func startupFailures(t *testing.T, port string) int {
 			samples = append(samples, line)
 		}
 		if value, ok := strings.CutPrefix(line, "kmon_reconciliation_failures_total "); ok {
+			var err error
 			failures, err = strconv.Atoi(value)
 			require.NoError(t, err)
 		}

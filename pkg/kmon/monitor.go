@@ -43,6 +43,7 @@ type Monitor struct {
 	parent       context.Context
 	stopping     bool
 	warmingUp    bool
+	lastConsume  time.Time // Latest eligible local poll across all partitions, under mu.
 	publishers   []partitionPublisher
 	measurements []probeMeasurements
 	work         sync.WaitGroup

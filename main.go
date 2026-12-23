@@ -63,16 +63,34 @@ func run(ctx context.Context, path string, port int) error {
 	}
 	fmt.Printf("Using config from %s: %s\n", path, cfg.String())
 
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{}
 	return listenAndRun(ctx, fmt.Sprintf(":%d", port), srv, func(root context.Context) (func(), error) {
 		k, err := kmon.NewKMonFromConfig(cfg, root)
 		if err != nil {
 			return nil, err
 		}
+		srv.Handler = monitoringMux(k.Ready)
 		return k.Start, nil
 	})
+}
+
+func monitoringMux(ready func() bool) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprint(w, "ok")
+	})
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if !ready() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, "not ready")
+			return
+		}
+		fmt.Fprint(w, "ready")
+	})
+	return mux
 }
 
 type serviceFactory func(context.Context) (start func(), err error)

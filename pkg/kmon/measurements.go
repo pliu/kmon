@@ -116,6 +116,9 @@ func (m *Monitor) recordObservation(partition int, timestamp int64, obs fetchObs
 	m.e2eStats[partition].Add(obs.consume.Sub(sentAt).Milliseconds())
 	m.p2bStats[partition].Add(obs.broker.Sub(sentAt).Milliseconds())
 	// Held observations can be released out of order by producer callbacks.
+	if obs.consume.After(m.lastConsume) {
+		m.lastConsume = obs.consume
+	}
 	state := &m.measurements[partition]
 	seconds := float64(obs.consume.Unix()) + float64(obs.consume.Nanosecond())/1e9
 	if state.consumeGauge != nil && seconds > state.lastConsumeSeconds {
