@@ -90,13 +90,13 @@ For example, suppose `statsWindowSeconds` is 5 (default 60) and refreshes fall o
 
 Reachable partitions can keep sampling during a broker outage, even when kmon starts with a leader unavailable. In that case kmon needs a stable nonzero topic ID, confirmed assignments and at least one usable leader on a live broker. It keeps every physical index active. If partition 1 is offline at startup, partitions 0 and 2 keep their numbers. Partition 1 starts with a zero last-consume timestamp and no latency samples. Restore the broker and watch for fresh probes on partition 1. Recovery preserves the topic ID, monitor UUID, clients and existing windows.
 
-All four success and failure counters remain cumulative within the process across window expiry and monitor replacement. In ordinary mode, compare their rates or deltas over the same interval on the affected partition and healthy peers.
+Success and failure counters, including the breakdown by cause, remain cumulative within the process across window expiry and monitor replacement. In ordinary mode, compare their rates or deltas over the same interval on the affected partition and healthy peers.
 
 - On partition 1, `kmon_produce_message_failure_count{partition="1"}` rises while `kmon_produce_message_count{partition="1"}` and `kmon_consume_message_count{partition="1"}` flatten.
 - On healthy peers such as partitions 0 and 2, both `kmon_produce_message_count` and `kmon_consume_message_count` keep increasing.
 - When partition 1 recovers, its produce and consume counts start increasing again. Its failure count levels off once failures stop. Each expired quantile pair returns on the first refresh with a fresh sample for that family.
 
-Check `kmon_consume_message_failure_count` rates alongside those changes. Overload and ordinary producer errors can also raise produce failures.
+Check `kmon_consume_message_failure_count` rates alongside those changes. Keep `kmon_produce_message_failure_count` for alerts covering all produce failures. Each failure also increments exactly one [cause counter](#how-capacity-and-recovery-work). Adding the total to the cause rates would double count failures. A cause that has never occurred on a partition may be absent.
 
 In ordinary mode, you can compare a partition's latency history for the same broker across topics kmon creates under the numeric ordering rule with identical broker IDs. Adding, removing or substituting IDs can change the mapping even if the broker count stays the same. External placement, reassignment or adoption can also change it with the same IDs. Check Kafka's actual partition assignments for the periods you compare before attributing history to a broker. Mirror mode combines all sources under `partition="0"`, so it cannot isolate a stalled source.
 
@@ -155,6 +155,22 @@ The maximum gap since the latest eligible local poll is the greater of 30 second
 For `P` physical partitions (`P > 0`), the shared producer buffer holds `B = max(10000, P + 1)` records. Each partition can reserve up to `L = min(64, floor((B - 1) / P))` probes, including queued work, blocked submissions and records awaiting callbacks. The spare slot covers the time between a callback returning a reservation and Kafka freeing its buffer slot.
 
 With three partitions, `B = 10000` and `L = 64`. At 10 ms intervals with no callbacks on partition 1, kmon rejects its 65th probe 640 ms after the first. Further probes for that partition fail immediately while the other partitions continue sampling.
+
+Compare these five-minute rates in failures per second. The first counts probes kmon skips because the partition has no free reservation or queue space. These probes never reach the Kafka client and add no latency samples, so the latency windows can understate a stall.
+
+```promql
+sum by (job, instance, partition) (
+  rate(kmon_produce_message_failures_by_cause_total{cause="local_rejection"}[5m])
+)
+```
+
+The second counts failures after admission. An `expiration` can include time spent in the queue, even the entire five seconds. A `callback_error` means the producer reported an error before the deadline. The client can report an error before any broker responds. Neither cause alone proves a broker failed.
+
+```promql
+sum by (job, instance, partition) (
+  rate(kmon_produce_message_failures_by_cause_total{cause=~"expiration|callback_error"}[5m])
+)
+```
 
 Each probe has **five seconds from admission** to receive an acknowledgement, including time spent in the queue. A local rejection, producer error or expiry increments the produce failure count once. A submitted probe keeps its reservation until the first callback, even after expiry. A late callback cannot count as a success or add a second failure. As callbacks resume, ordinary sampling ticks reuse the freed slots automatically with the same monitor and UUID. No restart or replay of missed ticks is needed.
 

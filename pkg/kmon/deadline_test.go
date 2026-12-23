@@ -17,17 +17,19 @@ func TestProbeDeadline(t *testing.T) {
 	for _, mirror := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mirror=%t", mirror), func(t *testing.T) {
 			for _, tc := range []struct {
-				name    string
-				mode    submissionMode
-				delay   time.Duration
-				err     error
-				success bool
+				name     string
+				mode     submissionMode
+				delay    time.Duration
+				err      error
+				failures causeCounts
 			}{
-				{"just before", holdCallback, 5*time.Second - time.Nanosecond, nil, true},
-				{"exactly due", holdCallback, 5 * time.Second, nil, false},
-				{"overdue", holdCallback, 5*time.Second + time.Nanosecond, nil, false},
-				{"inline error", inlineError, 0, kgo.ErrMaxBuffered, false},
-				{"delayed error", holdCallback, time.Second, kgo.ErrMaxBuffered, false},
+				{"just before", holdCallback, 5*time.Second - time.Nanosecond, nil, causeCounts{}},
+				{"exactly due", holdCallback, 5 * time.Second, nil, causeCounts{expirations: 1}},
+				{"error at deadline", holdCallback, 5 * time.Second, kgo.ErrMaxBuffered, causeCounts{expirations: 1}},
+				{"overdue", holdCallback, 5*time.Second + time.Nanosecond, nil, causeCounts{expirations: 1}},
+				{"inline error", inlineError, 0, kgo.ErrMaxBuffered, causeCounts{callbackErrors: 1}},
+				{"delayed error", holdCallback, time.Second, kgo.ErrMaxBuffered, causeCounts{callbackErrors: 1}},
+				{"client timeout", holdCallback, time.Second, context.DeadlineExceeded, causeCounts{callbackErrors: 1}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					client := newProbeClient()
@@ -35,6 +37,7 @@ func TestProbeDeadline(t *testing.T) {
 					m := newMonitorWithClients(client, "source", client, "id", 3, time.Hour, time.Minute, mirror, 5)
 					clock := useManualClock(m)
 					before := readProduceCounts(t)
+					causes := gatherFailureCauses(t)
 					ctx, _ := startTestPublisher(t, m)
 					m.publishProbe(ctx, 1)
 					probe := client.takeProbes(t, 1)[1]
@@ -50,19 +53,25 @@ func TestProbeDeadline(t *testing.T) {
 					require.Error(t, probe.ctx.Err())
 					requireReservations(t, m, 0, 0)
 					var successes, failures [3]int
-					if tc.success {
+					if tc.failures == (causeCounts{}) {
 						successes[1] = 1
 						require.Equal(t, []int64{4999}, m.producerAckStats[m.measurementPartition(1)].Values())
 					} else {
 						failures[1] = 1
 					}
-					requireProduceDeltas(t, m, before, successes, failures)
+					check := func() {
+						t.Helper()
+						requireProduceDeltas(t, m, before, successes, failures)
+						causes.check(t, m, failureSnapshot{1: tc.failures})
+					}
+					check()
 					resume()
 					probe.complete(&probe.record, nil)
+					check()
 					probe.complete(&probe.record, kgo.ErrMaxBuffered)
 					clock.advance(t, 6*time.Second)
 					require.Zero(t, clock.registrations())
-					requireProduceDeltas(t, m, before, successes, failures)
+					check()
 				})
 			}
 
@@ -80,10 +89,12 @@ func TestProbeDeadline(t *testing.T) {
 			t.Run("delayed submission succeeds", func(t *testing.T) {
 				m, clock, probe := submitDelayedProbe(t, mirror)
 				before := readProduceCounts(t)
+				causes := gatherFailureCauses(t)
 				clock.advance(t, 13*time.Millisecond)
 				probe.complete(&probe.record, nil)
 				requireReservations(t, m, 0, 0)
 				requireProduceDeltas(t, m, before, [3]int{0, 1}, [3]int{})
+				causes.check(t, m, nil)
 				require.Equal(t, []int64{13}, m.producerAckStats[m.measurementPartition(1)].Values())
 			})
 			t.Run("delayed submission expires before callback", func(t *testing.T) {
@@ -147,6 +158,7 @@ func testProductionScheduler(t *testing.T) {
 // into the stall. It spends two seconds queued and has three left to deliver.
 func submitDelayedProbe(t *testing.T, mirror bool) (*Monitor, *manualClock, capturedProbe) {
 	t.Helper()
+	causes := gatherFailureCauses(t)
 	client := newProbeClient()
 	client.mode[1] = blockSubmission
 	m := newMonitorWithClients(client, "source", client, "id", 3, time.Hour, time.Minute, mirror, 7)
@@ -166,6 +178,7 @@ func submitDelayedProbe(t *testing.T, mirror bool) (*Monitor, *manualClock, capt
 	await(t, probe.returned)
 	requireReservations(t, m, 1, 0)
 	requireProduceDeltas(t, m, before, [3]int{}, [3]int{0, 1})
+	causes.check(t, m, failureSnapshot{1: {expirations: 1}})
 	deadline, ok := probe.ctx.Deadline()
 	require.True(t, ok)
 	require.Equal(t, admitted.Add(5*time.Second), deadline)
@@ -177,24 +190,31 @@ func submitDelayedProbe(t *testing.T, mirror bool) (*Monitor, *manualClock, capt
 func testDelayedExpiry(t *testing.T, mirror, callbackFirst bool) {
 	m, clock, probe := submitDelayedProbe(t, mirror)
 	before := readProduceCounts(t)
+	causes := gatherFailureCauses(t)
+	want := failureSnapshot{1: {expirations: 1}}
 	resume := clock.advancePaused(t, 3*time.Second)
 	defer resume()
 	failure := [3]int{0, 1}
 	if callbackFirst {
 		requireProduceDeltas(t, m, before, [3]int{}, [3]int{})
+		causes.check(t, m, nil)
 	} else {
 		resume()
 		requireProduceDeltas(t, m, before, [3]int{}, failure)
+		causes.check(t, m, want)
 		requireReservations(t, m, 1, 0)
 	}
 	probe.complete(&probe.record, nil)
 	requireProduceDeltas(t, m, before, [3]int{}, failure)
+	causes.check(t, m, want)
 	requireReservations(t, m, 0, 0)
 	resume()
 	requireProduceDeltas(t, m, before, [3]int{}, failure)
+	causes.check(t, m, want)
 }
 
 func testWithheldDeadline(t *testing.T, mirror bool, lateErr error) {
+	causes := gatherFailureCauses(t)
 	client := newProbeClient()
 	client.mode[1] = holdCallback
 	m := newMonitorWithClients(client, "source", client, "id", 3, time.Hour, time.Minute, mirror, 5)
@@ -210,6 +230,7 @@ func testWithheldDeadline(t *testing.T, mirror bool, lateErr error) {
 	clock.advance(t, time.Nanosecond)
 	require.ErrorIs(t, old.ctx.Err(), context.DeadlineExceeded)
 	requireProduceDeltas(t, m, before, [3]int{}, [3]int{0, 1})
+	causes.check(t, m, failureSnapshot{1: {expirations: 1}})
 	requireReservations(t, m, 1, 0)
 
 	for round := 1; round <= 3; round++ {
@@ -220,14 +241,19 @@ func testWithheldDeadline(t *testing.T, mirror bool, lateErr error) {
 		requireReservations(t, m, 1, 0)
 		require.Zero(t, clock.registrations())
 		requireProduceDeltas(t, m, before, [3]int{round, 0, round}, [3]int{0, 1 + round})
+		causes.check(t, m, failureSnapshot{1: {rejections: round, expirations: 1}})
 	}
 
 	old.complete(&kgo.Record{}, lateErr)
+	want := failureSnapshot{1: {rejections: 3, expirations: 1}}
+	causes.check(t, m, want)
 	requireReservations(t, m, 0, 0)
 	m.publishProbe(ctx, 1)
 	fresh := client.takeProbes(t, 1)[1]
 	old.complete(&old.record, nil)
+	causes.check(t, m, want)
 	old.complete(&old.record, kgo.ErrMaxBuffered)
+	causes.check(t, m, want)
 	require.NoError(t, fresh.ctx.Err())
 	requireReservations(t, m, 1, 0)
 	requireProduceDeltas(t, m, before, [3]int{3, 0, 3}, [3]int{0, 4})
@@ -235,16 +261,18 @@ func testWithheldDeadline(t *testing.T, mirror bool, lateErr error) {
 	fresh.complete(&fresh.record, nil)
 	requireReservations(t, m, 0, 0)
 	requireProduceDeltas(t, m, before, [3]int{3, 1, 3}, [3]int{0, 4})
-	want := []int64{7}
+	wantAck := []int64{7}
 	if mirror {
-		want = []int64{0, 0, 0, 0, 0, 0, 7}
+		wantAck = []int64{0, 0, 0, 0, 0, 0, 7}
 	}
-	require.Equal(t, want, m.producerAckStats[m.measurementPartition(1)].Values())
+	require.Equal(t, wantAck, m.producerAckStats[m.measurementPartition(1)].Values())
 	stop()
 	client.requireClosed(t, [3]int{3, 2, 3})
+	causes.check(t, m, want)
 }
 
 func testQueuedDeadline(t *testing.T, mirror, pauseNotifications bool) {
+	causes := gatherFailureCauses(t)
 	client := newProbeClient()
 	client.mode[1] = blockSubmission
 	m := newMonitorWithClients(client, "source", client, "id", 3, time.Hour, time.Minute, mirror, 10)
@@ -277,26 +305,32 @@ func testQueuedDeadline(t *testing.T, mirror, pauseNotifications bool) {
 	// A fresh probe behind the expired one is a dequeue barrier.
 	m.publishProbe(ctx, 1)
 	failures := [3]int{0, 2}
+	want := failureSnapshot{1: {expirations: 2}}
 	if pauseNotifications {
 		requireProduceDeltas(t, m, before, [3]int{1, 0, 1}, [3]int{})
+		causes.check(t, m, nil)
 	} else {
 		requireProduceDeltas(t, m, before, [3]int{1, 0, 1}, failures)
+		causes.check(t, m, want)
 	}
 	release()
 	await(t, blocked.returned)
 	live := client.takeProbes(t, 1)[1]
 	requireReservations(t, m, 1, 0)
 	requireProduceDeltas(t, m, before, [3]int{1, 0, 1}, failures)
+	causes.check(t, m, want)
 	resume()
 	live.complete(&live.record, nil)
 	requireReservations(t, m, 0, 0)
 	requireProduceDeltas(t, m, before, [3]int{1, 1, 1}, failures)
 	stop()
 	client.requireClosed(t, [3]int{1, 2, 1})
+	causes.check(t, m, want)
 }
 
 func TestProbeDeadlineCancellation(t *testing.T) {
 	t.Run("parent cancelled before sampler stops", func(t *testing.T) {
+		causes := gatherFailureCauses(t)
 		client := newProbeClient()
 		client.holdCallbacks()
 		m := NewMonitorWithClients(client, "source", client, "id", 3, time.Hour, time.Minute, false)
@@ -317,11 +351,16 @@ func TestProbeDeadlineCancellation(t *testing.T) {
 
 		cancel()
 		live.complete(&live.record, kgo.ErrMaxBuffered)
+		causes.check(t, m, nil)
 		due[1].complete(&kgo.Record{}, nil)
+		causes.check(t, m, failureSnapshot{1: {expirations: 1}})
 		requireProduceDeltas(t, m, before, [3]int{}, [3]int{0, 1})
 		resume()
+		want := failureSnapshot{1: {expirations: 1}, 2: {expirations: 1}}
+		causes.check(t, m, want)
 		requireProduceDeltas(t, m, before, [3]int{}, [3]int{0, 1, 1})
 		due[2].complete(&kgo.Record{}, kgo.ErrMaxBuffered)
+		causes.check(t, m, want)
 		require.Zero(t, clock.registrations())
 		requireProduceDeltas(t, m, before, [3]int{}, [3]int{0, 1, 1})
 	})
@@ -336,6 +375,7 @@ func TestProbeDeadlineCancellation(t *testing.T) {
 }
 
 func testDeadlineShutdown(t *testing.T, mirror, polling bool) {
+	causes := gatherFailureCauses(t)
 	h := newMonitorHarness(t, mirror)
 	clock := useManualClock(h.monitor)
 	done := h.start(t)
@@ -376,6 +416,13 @@ func testDeadlineShutdown(t *testing.T, mirror, polling bool) {
 	// Only shutdown can decide partition 2 while its hook is paused.
 	// It must count the expiry and wait for the running hook before close.
 	await(t, held.stopped)
+	want := failureSnapshot{1: {expirations: 1}, 2: {expirations: 1}}
+	// Wait for stop to finish the decision under the monitor lock.
+	h.monitor.mu.Lock()
+	stopping := h.monitor.stopping
+	h.monitor.mu.Unlock()
+	require.True(t, stopping)
+	causes.check(t, h.monitor, want)
 	select {
 	case <-done:
 		require.FailNow(t, "monitor returned with a running deadline hook")
@@ -400,4 +447,5 @@ func testDeadlineShutdown(t *testing.T, mirror, polling bool) {
 	}
 	clock.advance(t, 10*time.Second)
 	requireProduceDeltas(t, h.monitor, h.before, [3]int{1}, [3]int{0, 1, 1})
+	causes.check(t, h.monitor, want)
 }

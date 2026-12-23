@@ -153,6 +153,7 @@ func testWarmupMeasurements(t *testing.T, mirror bool) {
 }
 
 func testHealthyMeasurements(t *testing.T, mirror bool) {
+	causes := gatherFailureCauses(t)
 	client := newProbeClient()
 	m := NewMonitorWithClients(client, "topic", client, "id", 3, time.Second, 5*time.Minute, mirror)
 	require.Equal(t, mirror, m.isMirror)
@@ -224,9 +225,11 @@ func testHealthyMeasurements(t *testing.T, mirror bool) {
 	}
 	client.deliver(t, "topic", ignored)
 	before.check(t, m, total, [3]int{}, total)
+	require.Equal(t, causes, gatherFailureCauses(t), "healthy probes must not create cause series")
 }
 
 func testFetchOrder(t *testing.T, mirror bool, outcome string) {
+	causes := gatherFailureCauses(t)
 	client := newProbeClient()
 	client.mode[1] = holdCallback
 	m := NewMonitorWithClients(client, "topic", client, "id", 3, time.Second, time.Minute, mirror)
@@ -249,6 +252,7 @@ func testFetchOrder(t *testing.T, mirror bool, outcome string) {
 		clock.advance(t, 6*time.Second)
 		m.handleConsumedRecord(&record, clock.read())
 		before.check(t, m, one, [3]int{}, one)
+		causes.check(t, m, nil)
 		require.Equal(t, []int64{6007}, m.e2eStats[p].Values())
 		require.Equal(t, []int64{6005}, m.b2cStats[p].Values())
 		return
@@ -259,11 +263,21 @@ func testFetchOrder(t *testing.T, mirror bool, outcome string) {
 	record.Timestamp = clock.read()
 	m.handleConsumedRecord(&record, clock.read())
 	before.check(t, m, [3]int{}, [3]int{}, [3]int{})
+	causes.check(t, m, nil)
+	want := failureSnapshot{1: {callbackErrors: 1}}
+	checkFailure := func() {
+		t.Helper()
+		before.check(t, m, [3]int{}, one, [3]int{})
+		causes.check(t, m, want)
+	}
 	switch outcome {
 	case "success":
 		probe.complete(&probe.record, nil)
+		before.check(t, m, one, [3]int{}, one)
+		causes.check(t, m, nil)
 		probe.complete(&probe.record, kgo.ErrMaxBuffered)
 		before.check(t, m, one, [3]int{}, one)
+		causes.check(t, m, nil)
 		require.Equal(t, []int64{11}, m.producerAckStats[p].Values())
 		require.Equal(t, []int64{2}, m.p2bStats[p].Values())
 		require.Equal(t, []int64{5}, m.b2cStats[p].Values())
@@ -272,24 +286,30 @@ func testFetchOrder(t *testing.T, mirror bool, outcome string) {
 	case "error":
 		probe.complete(&kgo.Record{}, kgo.ErrMaxBuffered)
 	case "expiry":
+		want = failureSnapshot{1: {expirations: 1}}
 		resume := clock.advancePaused(t, 5*time.Second-11*time.Millisecond)
 		defer resume()
 		// The fetch itself must settle expiry even with the timer paused.
 		m.handleConsumedRecord(&record, clock.read())
-		before.check(t, m, [3]int{}, one, [3]int{})
+		checkFailure()
 		requireReservations(t, m, 1, 0)
 		resume()
 		m.handleConsumedRecord(&record, clock.read())
-		before.check(t, m, [3]int{}, one, [3]int{})
+		checkFailure()
 		probe.complete(&probe.record, nil)
 	}
 	requireReservations(t, m, 0, 0)
+	checkFailure()
 	probe.complete(&probe.record, nil)
+	checkFailure()
+	probe.complete(&probe.record, kgo.ErrMaxBuffered)
+	checkFailure()
 	m.handleConsumedRecord(&record, clock.read())
-	before.check(t, m, [3]int{}, one, [3]int{})
+	checkFailure()
 }
 
 func testMirrorRecovery(t *testing.T) {
+	causes := gatherFailureCauses(t)
 	client := newProbeClient()
 	client.holdCallbacks()
 	m := newMonitorWithClients(client, "topic", client, "id", 3, time.Second, time.Minute, true, 5)
@@ -336,16 +356,20 @@ func testMirrorRecovery(t *testing.T) {
 	}
 	requireReservations(t, m, 1, 0)
 	before.check(t, m, [3]int{2, 0, 2}, [3]int{0, 1}, [3]int{2, 0, 2})
+	causes.check(t, m, failureSnapshot{1: {rejections: 1}})
 	require.Equal(t, []int64{4, 4, 16, 16}, m.producerAckStats[0].Values())
 	require.Equal(t, []int64{0, 1, 2, 2}, m.p2bStats[0].Values())
 	require.Equal(t, []int64{3, 3, 3, 3}, m.b2cStats[0].Values())
 	require.Equal(t, []int64{3, 4, 5, 5}, m.e2eStats[0].Values())
 
 	clock.advance(t, 5*time.Second)
+	expired := failureSnapshot{1: {rejections: 1, expirations: 1}}
+	causes.check(t, m, expired)
 	old := probes[1].record
 	old.Partition = 0
 	m.handleConsumedRecord(&old, clock.read())
 	probes[1].complete(&old, nil)
+	causes.check(t, m, expired)
 	requireReservations(t, m, 0, 0)
 	m.publishProbe(ctx, 1)
 	fresh := client.takeProbes(t, 1)[1]
@@ -357,7 +381,15 @@ func testMirrorRecovery(t *testing.T) {
 	m.handleConsumedRecord(&record, clock.read())
 	m.handleConsumedRecord(&old, clock.read())
 	before.check(t, m, [3]int{2, 1, 2}, [3]int{0, 2}, [3]int{2, 1, 2})
+	causes.check(t, m, expired)
 	require.Equal(t, []int64{3, 4, 5, 5, 9}, m.e2eStats[0].Values())
+
+	m.publishProbe(ctx, 1)
+	failed := client.takeProbes(t, 1)[1]
+	failed.complete(&kgo.Record{Partition: 2}, kgo.ErrMaxBuffered)
+	requireReservations(t, m, 0, 0)
+	before.check(t, m, [3]int{2, 1, 2}, [3]int{0, 3}, [3]int{2, 1, 2})
+	causes.check(t, m, failureSnapshot{1: {rejections: 1, expirations: 1, callbackErrors: 1}})
 }
 
 func testConcurrentDelivery(t *testing.T) {
@@ -487,6 +519,7 @@ func TestFailedProbeHistory(t *testing.T) {
 }
 
 func testHistoryEviction(t *testing.T, mirror bool) {
+	causes := gatherFailureCauses(t)
 	client := newProbeClient()
 	client.mode[1] = holdCallback
 	m := NewMonitorWithClients(client, "topic", client, "id", 3, time.Second, time.Minute, mirror)
@@ -543,11 +576,15 @@ func testHistoryEviction(t *testing.T, mirror bool) {
 	}
 	before.check(t, m, [3]int{0, 2}, [3]int{0, 5}, consumed)
 	require.Equal(t, start.UnixNano()+3, history.cutoff)
+	want := failureSnapshot{1: {callbackErrors: 5}}
+	causes.check(t, m, want)
 	stop()
 	require.Nil(t, m.measurements)
+	causes.check(t, m, want)
 
 	other := newProbeClient()
 	next := NewMonitorWithClients(other, "topic", other, "new-id", 3, time.Second, time.Minute, mirror)
+	causes.check(t, next, want)
 	before = readMeasurementCounts(t)
 	record := probes[0].record
 	next.handleConsumedRecord(&record, clock.read())

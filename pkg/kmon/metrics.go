@@ -175,6 +175,13 @@ var (
 		},
 		[]string{"partition"},
 	)
+	produceMessageFailuresByCause = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "kmon_produce_message_failures_by_cause_total",
+			Help: "Total number of produce message failures by cause",
+		},
+		[]string{"partition", "cause"},
+	)
 	ConsumeMessageFailureCount = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "kmon_consume_message_failure_count",

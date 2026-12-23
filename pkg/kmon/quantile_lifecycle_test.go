@@ -300,6 +300,7 @@ func (h *managedQuantiles) publish(t *testing.T, base int, counts messageCounter
 }
 
 func testQuantileHandoff(t *testing.T, nextPartitions int) {
+	causes := gatherFailureCauses(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	k := &KMon{rootCtx: ctx, topicManager: &TopicManager{}}
 	t.Cleanup(func() {
@@ -312,6 +313,9 @@ func testQuantileHandoff(t *testing.T, nextPartitions int) {
 	resume := sync.OnceFunc(func() { close(pause.release) })
 	defer resume()
 	a := installQuantiles(t, k, "A", 3, pause, nil, counts)
+	// Each installation fails one warmup callback per physical partition.
+	failures := failureSnapshot{0: {callbackErrors: 1}, 1: {callbackErrors: 1}, 2: {callbackErrors: 1}}
+	causes.check(t, a.m, failures)
 	a.publish(t, 10, counts)
 	if nextPartitions < a.m.partitions {
 		pause.arm <- struct{}{}
@@ -351,11 +355,16 @@ func testQuantileHandoff(t *testing.T, nextPartitions int) {
 	require.Nil(t, k.currentMonitor())
 	require.Nil(t, k.monitorCancelFunc)
 	requireMeasurements(t, latencyGauges{}, counts)
+	causes.check(t, a.m, failures)
 
 	releaseClose := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(releaseClose) })
 	defer unblock()
 	b := installQuantiles(t, k, "B", nextPartitions, nil, releaseClose, counts)
+	for p := range nextPartitions {
+		failures[p] = causeCounts{callbackErrors: 2}
+	}
+	causes.check(t, b.m, failures)
 	want := b.publish(t, 30, counts)
 	resume()
 	await(t, a.closing)
@@ -376,6 +385,7 @@ func testQuantileHandoff(t *testing.T, nextPartitions int) {
 	b.clock.advance(t, 6*time.Second)
 	b.m.refreshQuantiles(b.m.parent)
 	requireMeasurements(t, latencyGauges{}, counts)
+	causes.check(t, b.m, failures)
 	require.Equal(t, 1.0, gatherProcessMetrics(t).present, "all partitions stalled")
 	b.publish(t, 50, counts)
 	cancel()
@@ -391,6 +401,7 @@ func testQuantileHandoff(t *testing.T, nextPartitions int) {
 	a.client.requireClosed(t, a.calls)
 	b.client.requireClosed(t, b.calls)
 	requireMeasurements(t, latencyGauges{}, counts)
+	causes.check(t, b.m, failures)
 }
 
 func testQuantilePreStartWithdrawal(t *testing.T) {

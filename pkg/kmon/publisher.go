@@ -24,6 +24,15 @@ const (
 	probeAbandoned
 )
 
+type probeFailureCause string
+
+const (
+	noFailure      probeFailureCause = ""
+	localRejection probeFailureCause = "local_rejection"
+	expiration     probeFailureCause = "expiration"
+	callbackError  probeFailureCause = "callback_error"
+)
+
 type probeAttempt struct {
 	target   int
 	deadline time.Time
@@ -104,7 +113,7 @@ func (m *Monitor) publishProbe(ctx context.Context, partition int) {
 
 	pub := &m.publishers[partition]
 	if len(pub.pending) >= m.partitionLimit {
-		m.recordProduceFailure(partition)
+		m.recordProduceFailure(partition, localRejection)
 		return
 	}
 
@@ -122,7 +131,7 @@ func (m *Monitor) publishProbe(ctx context.Context, partition int) {
 	select {
 	case pub.queue <- attempt:
 	default:
-		m.finishProbeLocked(attempt, probeFailed, m.clock.now())
+		m.finishProbeLocked(attempt, probeFailed, localRejection, m.clock.now())
 		m.releaseLocked(attempt)
 	}
 }
@@ -180,11 +189,11 @@ func (m *Monitor) completeProbe(attempt *probeAttempt, err error) {
 	}
 	now := m.clock.now()
 	if m.checkProbeLocked(attempt, now) {
-		outcome := probeSucceeded
 		if err != nil {
-			outcome = probeFailed
+			m.finishProbeLocked(attempt, probeFailed, callbackError, now)
+		} else {
+			m.finishProbeLocked(attempt, probeSucceeded, noFailure, now)
 		}
-		m.finishProbeLocked(attempt, outcome, now)
 	}
 	// Only a submitted probe reaches this callback. Until then an expired
 	// probe stays in the active lookup along with its physical reservation.
@@ -199,17 +208,20 @@ func (m *Monitor) checkProbeLocked(attempt *probeAttempt, now time.Time) bool {
 		return false
 	}
 	if !now.Before(attempt.deadline) {
-		m.finishProbeLocked(attempt, probeFailed, now)
+		m.finishProbeLocked(attempt, probeFailed, expiration, now)
 		return false
 	}
 	if m.stoppedLocked() {
-		m.finishProbeLocked(attempt, probeAbandoned, now)
+		m.finishProbeLocked(attempt, probeAbandoned, noFailure, now)
 		return false
 	}
 	return true
 }
 
-func (m *Monitor) finishProbeLocked(attempt *probeAttempt, outcome probeOutcome, now time.Time) {
+func (m *Monitor) finishProbeLocked(attempt *probeAttempt, outcome probeOutcome, cause probeFailureCause, now time.Time) {
+	if outcome != probeFailed && cause != noFailure {
+		panic("only failed probes can have a failure cause")
+	}
 	attempt.outcome = outcome
 	// A hook that has already started owns its own Done, including when
 	// it is the handler making this decision.
@@ -219,7 +231,7 @@ func (m *Monitor) finishProbeLocked(attempt *probeAttempt, outcome probeOutcome,
 	attempt.cancel()
 	switch outcome {
 	case probeFailed:
-		m.recordProduceFailure(attempt.target)
+		m.recordProduceFailure(attempt.target, cause)
 	case probeSucceeded:
 		m.recordProduceSuccess(attempt, now)
 	}

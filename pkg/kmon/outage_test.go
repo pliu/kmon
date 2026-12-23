@@ -121,13 +121,14 @@ func (r *outageRun) fetch(t *testing.T, probes []capturedProbe) {
 
 type outageSnapshot struct {
 	counts       measurementCounts
+	causes       failureSnapshot
 	acknowledged [3]int
 	samples      [3][4]int
 }
 
 func (r *outageRun) snapshot(t *testing.T) outageSnapshot {
 	t.Helper()
-	s := outageSnapshot{counts: readMeasurementCounts(t)}
+	s := outageSnapshot{counts: readMeasurementCounts(t), causes: gatherFailureCauses(t)}
 	m := r.monitor
 	for p, counts := range r.client.snapshot().partition {
 		s.acknowledged[p] = counts.acknowledged
@@ -151,10 +152,11 @@ func (r *outageRun) snapshot(t *testing.T) outageSnapshot {
 	return s
 }
 
-func (r *outageRun) checkProgress(t *testing.T, before outageSnapshot, successes [3]int, failures int) outageSnapshot {
+func (r *outageRun) checkProgress(t *testing.T, before outageSnapshot, successes [3]int, failures causeCounts) outageSnapshot {
 	t.Helper()
 	after := r.snapshot(t)
-	before.counts.produce.checkDeltas(t, after.counts.produce, successes, [3]int{0, failures, 0})
+	before.causes.checkDeltas(t, after.causes, false, failureSnapshot{1: failures})
+	before.counts.produce.checkDeltas(t, after.counts.produce, successes, [3]int{0, failures.total()})
 	before.counts.checkConsumeDeltas(t, after.counts, successes, [3]int{})
 	for p, n := range successes {
 		require.Equal(t, n, after.acknowledged[p]-before.acknowledged[p], "callbacks on %d", p)
@@ -200,6 +202,7 @@ func (r *outageRun) recover(t *testing.T, before outageSnapshot, rounds int) {
 			err = kgo.ErrMaxBuffered
 		}
 		probe.complete(&probe.record, err)
+		require.Equal(t, before, r.snapshot(t))
 		left := len(r.held) - i - 1
 		require.Equal(t, [3]int{0, left, 0}, r.reservations())
 		buffer := r.client.snapshot()
@@ -207,6 +210,7 @@ func (r *outageRun) recover(t *testing.T, before outageSnapshot, rounds int) {
 		require.Equal(t, left, buffer.total.outstanding)
 		if i == 0 {
 			probe.complete(&probe.record, kgo.ErrMaxBuffered)
+			require.Equal(t, before, r.snapshot(t))
 			require.Equal(t, [3]int{0, left, 0}, r.reservations())
 			require.Equal(t, left, r.client.snapshot().total.outstanding)
 		}
@@ -219,7 +223,7 @@ func (r *outageRun) recover(t *testing.T, before outageSnapshot, rounds int) {
 	for range rounds {
 		r.round(t, false)
 	}
-	after := r.checkProgress(t, before, [3]int{rounds, rounds, rounds}, 0)
+	after := r.checkProgress(t, before, [3]int{rounds, rounds, rounds}, causeCounts{})
 	r.fetch(t, r.held[:1])
 	require.Equal(t, after, r.snapshot(t))
 	require.Equal(t, [3]int{}, r.reservations())
@@ -239,12 +243,16 @@ func TestProbeOutage(t *testing.T) {
 		for range 1000 {
 			r.round(t, true)
 		}
-		previous = r.checkProgress(t, previous, [3]int{1000, 0, 1000}, 1000)
+		failures := causeCounts{rejections: 1000}
+		if block == 1 {
+			failures = causeCounts{rejections: 936, expirations: 64}
+		}
+		previous = r.checkProgress(t, previous, [3]int{1000, 0, 1000}, failures)
 		r.checkStall(t, block*1000)
 	}
 	failures := previous.counts.produce.failure[1] - start.counts.produce.failure[1]
 	require.Equal(t, 11_936, r.rejections)
-	require.Equal(t, 64, failures-r.rejections, "expirations")
+	start.causes.checkDeltas(t, previous.causes, false, failureSnapshot{1: {rejections: 11_936, expirations: 64}})
 	require.Equal(t, 12_000, failures)
 	r.recover(t, previous, 100)
 }
@@ -255,11 +263,14 @@ func TestFiveSlotOutage(t *testing.T) {
 	for range 26 {
 		r.round(t, true)
 	}
-	beforeExpiry := r.checkProgress(t, start, [3]int{26, 0, 26}, 25)
+	beforeExpiry := r.checkProgress(t, start, [3]int{26, 0, 26}, causeCounts{rejections: 25})
+	require.Equal(t, 25, r.rejections)
 	r.checkStall(t, 26)
 	require.NoError(t, r.held[0].ctx.Err())
 	r.clock.advance(t, 5*time.Second-26*outageInterval)
-	expired := r.checkProgress(t, beforeExpiry, [3]int{}, 1)
+	expired := r.checkProgress(t, beforeExpiry, [3]int{}, causeCounts{expirations: 1})
+	start.causes.checkDeltas(t, expired.causes, false, failureSnapshot{1: {rejections: 25, expirations: 1}})
+	require.Equal(t, 26, expired.counts.produce.failure[1]-start.counts.produce.failure[1])
 	r.checkStall(t, 26)
 	r.recover(t, expired, 1)
 }

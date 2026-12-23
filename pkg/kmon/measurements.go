@@ -60,9 +60,15 @@ func (m *Monitor) recordProduceSuccess(attempt *probeAttempt, now time.Time) {
 	}
 }
 
-func (m *Monitor) recordProduceFailure(target int) {
-	p := m.measurementPartition(target)
-	ProduceMessageFailureCount.WithLabelValues(m.partitionLabel(p)).Inc()
+func (m *Monitor) recordProduceFailure(target int, cause probeFailureCause) {
+	switch cause {
+	case localRejection, expiration, callbackError:
+	default:
+		panic("invalid probe failure cause")
+	}
+	label := m.partitionLabel(m.measurementPartition(target))
+	ProduceMessageFailureCount.WithLabelValues(label).Inc()
+	produceMessageFailuresByCause.WithLabelValues(label, string(cause)).Inc()
 }
 
 func (m *Monitor) measurementPartition(target int) int {
