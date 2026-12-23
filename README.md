@@ -209,6 +209,50 @@ go test -c -race -tags integration -o "$TMPDIR/kmon-race.test" ./pkg/kmon
 "$TMPDIR/kmon-race.test" -test.v -test.count=1 -test.parallel=5 -test.timeout=2m
 ```
 
+### Separate restart with one broker offline
+
+Run this exercise alone after a passing `make all_tests` and [all nine absence checks](#after-every-run). Use an exclusively owned three-broker Compose deployment of `confluentinc/cp-kafka:7.8.0`. A seed override grants no authority to stop a broker. Keep the same Compose file and project in both terminals. Verify quorum, all advertised listeners, the scratch create/delete check above and persistent data mounts that survive stop/start. Record each service's container ID, Kafka node ID and advertised address. Use the real service names for your deployment.
+
+**Terminal 1** — Set `KMON_TEST_BROKERS` to all three verified advertised addresses and use a private `TMPDIR` outside the checkout. Build with both tags. Start the last command once the verifier in terminal 2 is ready. Preserve the test exit status and log.
+
+```sh
+export GOTOOLCHAIN=go1.23.8
+go test -race -count=1 -tags integration -run '^TestRestartObservation$' ./pkg/kmon
+go test -c -tags integration,brokeroutage -o "$TMPDIR/restart.test" ./pkg/kmon
+set -o pipefail
+"$TMPDIR/restart.test" -test.v -test.count=1 -test.run '^TestKMonRestartWithOfflineBroker$' -test.timeout=4m 2>&1 | tee "$TMPDIR/restart.log"
+```
+
+The driver has three minutes of work time. It reserves one absent `kmon-it-restart-<uuid>` name. It joins the original service, writes an acknowledged marker on partition 0, then verifies the marker with a fresh reader after a healthy restart. Check the new monitor UUID, unchanged topic ID, settings and sole assignments, and growth in all twelve windows. Both restarts must report zero admin writes.
+
+**Terminal 2** — Watch the live signals. Match partition 1's reported broker ID **and** advertised address to the verified service. Set `BROKER_SERVICE` to that exact service. If either value disagrees, abort without stopping anything. Before stopping it, arm an independent watchdog to start that service even if the terminal dies, plus exit and interrupt cleanup. Cap downtime at **60 seconds**. For example, in a dedicated Bash shell on the owned deployment, run this block only on **STOP BROKER**.
+
+```sh
+set -e
+: "${BROKER_SERVICE:?verify the reported ID and listener first}"
+restore_broker() { docker compose start "$BROKER_SERVICE"; }
+trap restore_broker EXIT
+trap 'exit 1' INT TERM HUP
+nohup sh -c 'sleep 55; docker compose start "$1"' sh "$BROKER_SERVICE" >"$TMPDIR/watchdog.log" 2>&1 </dev/null &
+watchdog=$!
+docker compose stop "$BROKER_SERVICE"
+```
+
+On **RESTORE BROKER**, any failure or lost test output, immediately run the following in terminal 2. Verify that the same container starts. Never remove or recreate it during the exercise.
+
+```sh
+restore_broker
+docker compose ps "$BROKER_SERVICE"
+kill "$watchdog" 2>/dev/null || true
+trap - EXIT INT TERM HUP
+```
+
+Allow **40 seconds** from the stop signal for operator action and matching named and listed metadata. Only the degraded service omits the stopped seed. Its **15 seconds** start before construction and include retries and the real three-second warmup. Check vectors A, B and C for positive lengths followed by two increases in every family on both peers. The offline partition stays active with zero consumption timestamp, zero window lengths, no latency gauges, no delivery or consume successes and rising produce failures. The **30 seconds** from the restore signal include reaction and broker startup. Require all leaders back, advancing consume timestamps and two positive vectors with growth across all twelve lengths on the same outage monitor UUID and Kafka ID.
+
+Save the timestamped vectors, failures, lifecycle and cleanup output. On every exit restore the broker first and verify quorum, all three listeners and the original data directories. After a stop signal, cleanup requires three consecutive seconds of healthy observations within its 30-second check. Check the driver's confirmation of all three brokers, a live controller and the current partition leaders. If the probe topic disappeared, the driver reports the lost log as a failure and still waits for the brokers and controller once both metadata reads confirm absence.
+
+Verify the exact owned name's absence in a fresh listing. A failed join leaves the topic for inspection. Never delete while an owner may still be running. Resolve any cleanup failure before another run.
+
 ### Separate single-broker stall
 
 Run this **only on a dedicated Compose deployment you own**, with no other tests running. A seed override grants no permission to pause a broker. Keep logs, assignments, timestamped scrapes and counter deltas under the private `TMPDIR`. Use the same environment in both terminals.
@@ -232,6 +276,8 @@ Run this **only on a dedicated Compose deployment you own**, with no other tests
    ```sh
    docker compose exec -T kafka1 kafka-topics --bootstrap-server kafka1:9092 --delete --topic "$STALL_TOPIC"
    ```
+
+Repeat the stall with a fresh name and port and only `"statsWindowSeconds": 5` added to the configuration. Start with all four p50/p99 pairs visible per partition. Within the same pause cap, verify that the stalled partition's pairs disappear after expiry while the peers' pairs remain visible. Require all pairs to return within the recovery budget. Keep the watchdog and cleanup checks for both runs.
 
 After all checks, stop only the dedicated repository Compose cluster started with `make start_kafka` for this run.
 
