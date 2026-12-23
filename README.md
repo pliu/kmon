@@ -2,6 +2,12 @@
 
 A Kafka monitoring tool written in Go to provide insights into Kafka cluster performance and behavior. See the [architecture overview](docs/architecture/kmon/overview.md) for how kmon manages topics, sends probes and exports measurements.
 
+## Metrics listener and shutdown
+
+After reading and decoding the configuration, kmon binds the TCP port selected by `-metrics.port` (default `2112`) before creating any Kafka client. If the port is busy or invalid, kmon logs the attempted address and cause and exits nonzero without contacting Kafka or trying another port. Set `-metrics.port 0` to let the OS choose a port. The startup log shows the bound address.
+
+Once setup succeeds, `/metrics` can answer while kmon is still waiting for Kafka. An unexpected HTTP serving failure cancels monitoring and causes a nonzero exit. SIGINT and SIGTERM also cancel monitoring. In either case, kmon allows up to five seconds for active HTTP requests to finish. A clean signal shutdown exits zero. If HTTP shutdown fails or times out, kmon forces connections closed and exits nonzero.
+
 ## Topic ownership and recovery
 
 Reserve `producerMonitoringTopic` exclusively for one kmon instance. **A confirmed incompatible topic can be deleted and recreated.** Grant the producer principal `DescribeConfigs` on this topic so kmon can check its effective settings at startup. If Kafka denies the read or returns incomplete or invalid settings, kmon leaves the topic untouched and retries after five seconds.
@@ -106,6 +112,10 @@ golangci-lint version
 ### Everyday tests (no Kafka required)
 
 ```sh
+# Process startup, serving failures and graceful shutdown
+go test -count=1 -run '^(TestProcess|TestServeLifecycle)$' .
+go test -race -count=5 -run '^TestServeLifecycle$' .
+
 # Sustained outage and five-slot recovery regressions (no Kafka required)
 go test -count=1 -v -run '^(TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon
 
@@ -116,7 +126,7 @@ make unit_tests
 For acceptance, require empty formatting output and run both vet modes, tagged lint, the unit target above, race checks and the build.
 
 ```sh
-gofmt -l main.go internal pkg
+gofmt -l main.go main_test.go internal pkg
 go vet ./...
 go vet -tags integration ./...
 golangci-lint run --build-tags integration
