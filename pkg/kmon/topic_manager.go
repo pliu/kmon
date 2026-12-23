@@ -73,6 +73,7 @@ type TopicManager struct {
 	wake                    chan struct{}
 	newRetryTimer           func(time.Duration) (<-chan time.Time, func())
 	failureDelay            func(context.Context, time.Duration) error
+	completionTime          func() time.Time
 
 	ids topicIDs
 
@@ -111,6 +112,7 @@ func newTopicManager(admin topicAdmin, name string, interval time.Duration) *Top
 		reconciliationInterval: interval,
 		metadataDelay:          waitForDelay,
 		failureDelay:           waitForDelay,
+		completionTime:         time.Now,
 		wake:                   make(chan struct{}, 1),
 		newRetryTimer: func(delay time.Duration) (<-chan time.Time, func()) {
 			timer := time.NewTimer(delay)
@@ -275,13 +277,30 @@ func (tm *TopicManager) reconcileLocked(ctx context.Context, early bool) error {
 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, 1*time.Minute)
 	defer timeoutCancel()
 
-	if err := tm.reconcileTopic(timeoutCtx, early); err != nil {
-		if ctxErr := timeoutCtx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+	err := tm.reconcileTopic(timeoutCtx, early)
+	return tm.finishReconciliation(ctx, err, timeoutCtx.Err())
+}
+
+func (tm *TopicManager) finishReconciliation(parent context.Context, err, ctxErr error) error {
+	if err != nil {
+		if ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = fmt.Errorf("%w: %w", err, ctxErr)
 		}
-		return fmt.Errorf("reconcile topic %q: %w", tm.topicName, err)
+		err = fmt.Errorf("reconcile topic %q: %w", tm.topicName, err)
+	} else {
+		err = ctxErr
 	}
-	return timeoutCtx.Err()
+	// A pass deadline counts as a failure. Service shutdown does not.
+	if parent.Err() != nil {
+		return err
+	}
+	if err != nil {
+		reconciliationFailures.Inc()
+	} else {
+		now := tm.completionTime()
+		lastSuccessfulReconciliation.Set(float64(now.Unix()) + float64(now.Nanosecond())/1e9)
+	}
+	return err
 }
 
 func (tm *TopicManager) createTopic(ctx context.Context, brokerIDs *set.Set[int32]) error {

@@ -15,6 +15,32 @@ import (
 )
 
 func TestKMonLifecycle(t *testing.T) {
+	t.Run("presence before launch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		k := &KMon{rootCtx: ctx, topicManager: newTopicScript().tm}
+		first, next := &Monitor{}, &Monitor{}
+		t.Cleanup(first.retireGauges)
+		t.Cleanup(next.retireGauges)
+		k.publishMonitor(ctx, first)
+		require.Equal(t, 1.0, gatherProcessMetrics(t).present)
+		k.publishMonitor(ctx, next)
+		first.retireGauges()
+		first.retireGauges()
+		require.Equal(t, 1.0, gatherProcessMetrics(t).present)
+
+		// The launch goroutine has not run. Service exit alone must
+		// retire the published owner even though the pointer remains.
+		cancel()
+		k.Start()
+		require.Same(t, next, k.currentMonitor())
+		requireRetired(t, next)
+		require.Zero(t, gatherProcessMetrics(t).present)
+		k.publishMonitor(context.Background(), first)
+		require.Zero(t, gatherProcessMetrics(t).present)
+		k.publishMonitor(ctx, &Monitor{})
+		require.Zero(t, gatherProcessMetrics(t).present)
+	})
 	t.Run("incident shutdown", testIncidentShutdown)
 	t.Run("mirror incidents stay local", func(t *testing.T) {
 		k := &KMon{}

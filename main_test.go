@@ -54,13 +54,13 @@ type childProcess struct {
 	err  error // read only after done closes
 }
 
-func launch(t *testing.T, binary string, seed net.Listener, port int) *childProcess {
+func launch(t *testing.T, binary string, seed string, port int, timeout time.Duration) *childProcess {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := fmt.Sprintf(`{"producerKafkaConfig":{"seedBrokers":[%q]},"producerMonitoringTopic":"process-test"}`, seed.Addr())
+	cfg := fmt.Sprintf(`{"producerKafkaConfig":{"seedBrokers":[%q]},"producerMonitoringTopic":"process-test"}`, seed)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "test.json"), []byte(cfg), 0600))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	cmd := exec.CommandContext(ctx, binary, "-config.path", "test.json", "-metrics.port", strconv.Itoa(port))
 	child := &childProcess{cmd: cmd, done: make(chan struct{})}
 	cmd.Dir = dir
@@ -125,6 +125,50 @@ func get(url string) (string, error) {
 	return string(body), err
 }
 
+func (p *childProcess) metricsPort(t *testing.T) string {
+	t.Helper()
+	bound := regexp.MustCompile(`Starting Prometheus metrics server on [^"\s]+:([1-9][0-9]*)`)
+	require.Eventually(t, func() bool {
+		logs := p.log.String()
+		return bound.MatchString(logs) && strings.Contains(logs, "kmon started")
+	}, 3*time.Second, 10*time.Millisecond)
+	return bound.FindStringSubmatch(p.log.String())[1]
+}
+
+func (p *childProcess) stop(t *testing.T, sig os.Signal, port string) {
+	t.Helper()
+	require.NoError(t, p.cmd.Process.Signal(sig))
+	require.NoError(t, p.wait(t, 6*time.Second))
+	require.Contains(t, p.log.String(), "kmon stopped")
+	listenTCP(t, ":"+port)
+}
+
+// Match the entire set of kmon samples so even a zero-valued partition
+// child or a label on one of the process metrics fails the check.
+func startupFailures(t *testing.T, port string) int {
+	t.Helper()
+	body, err := get("http://127.0.0.1:" + port + "/metrics")
+	require.NoError(t, err)
+	require.Contains(t, body, "go_goroutines ")
+	var samples []string
+	var failures int
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, "kmon_") {
+			samples = append(samples, line)
+		}
+		if value, ok := strings.CutPrefix(line, "kmon_reconciliation_failures_total "); ok {
+			failures, err = strconv.Atoi(value)
+			require.NoError(t, err)
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"kmon_monitor_present 0",
+		"kmon_last_successful_reconciliation_timestamp_seconds 0",
+		"kmon_reconciliation_failures_total " + strconv.Itoa(failures),
+	}, samples)
+	return failures
+}
+
 func TestProcess(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "kmon")
 	build := exec.Command("go", "build", "-o", binary, ".")
@@ -134,7 +178,7 @@ func TestProcess(t *testing.T) {
 	checkBindFailure := func(t *testing.T, port int, cause string) {
 		t.Helper()
 		seed := listenTCP(t, "127.0.0.1:0")
-		child := launch(t, binary, seed, port)
+		child := launch(t, binary, seed.Addr().String(), port, 15*time.Second)
 		var exit *exec.ExitError
 		require.ErrorAs(t, child.wait(t, 3*time.Second), &exit)
 		require.Positive(t, exit.ExitCode())
@@ -157,7 +201,7 @@ func TestProcess(t *testing.T) {
 	for _, sig := range []os.Signal{syscall.SIGTERM, os.Interrupt} {
 		t.Run(sig.String(), func(t *testing.T) {
 			seed := listenTCP(t, "127.0.0.1:0")
-			child := launch(t, binary, seed, 0)
+			child := launch(t, binary, seed.Addr().String(), 0, 15*time.Second)
 			// Read the beginning of a real Kafka request and leave it unanswered.
 			require.NoError(t, seed.SetDeadline(time.Now().Add(4*time.Second)))
 			conn, err := seed.Accept()
@@ -167,24 +211,32 @@ func TestProcess(t *testing.T) {
 			_, err = io.ReadFull(conn, make([]byte, 4))
 			require.NoError(t, err)
 
-			bound := regexp.MustCompile(`Starting Prometheus metrics server on [^"\s]+:([1-9][0-9]*)`)
-			require.Eventually(t, func() bool {
-				logs := child.log.String()
-				match := bound.FindStringSubmatch(logs)
-				if match == nil || !strings.Contains(logs, "kmon started") {
-					return false
-				}
-				body, err := get("http://127.0.0.1:" + match[1] + "/metrics")
-				return err == nil && strings.Contains(body, "go_goroutines ")
-			}, 3*time.Second, 10*time.Millisecond, "expected Go metrics with Kafka blocked")
-			port := bound.FindStringSubmatch(child.log.String())[1]
-
-			require.NoError(t, child.cmd.Process.Signal(sig))
-			require.NoError(t, child.wait(t, 6*time.Second))
-			require.Contains(t, child.log.String(), "kmon stopped")
-			listenTCP(t, ":"+port)
+			port := child.metricsPort(t)
+			for range 3 {
+				require.Zero(t, startupFailures(t, port))
+			}
+			child.stop(t, sig, port)
 		})
 	}
+	t.Run("unreachable seed", func(t *testing.T) {
+		seed := listenTCP(t, "127.0.0.1:0")
+		addr := seed.Addr().String()
+		require.NoError(t, seed.Close())
+
+		const retryBudget = time.Minute + 5*time.Second + 3*time.Second
+		deadline := time.Now().Add(retryBudget)
+		child := launch(t, binary, addr, 0, retryBudget+10*time.Second)
+		port := child.metricsPort(t)
+		require.Eventually(t, func() bool {
+			return strings.Contains(child.log.String(), "failed to reconcile topic - retrying")
+		}, time.Until(deadline), 20*time.Millisecond)
+		require.Equal(t, 1, startupFailures(t, port))
+		require.Eventually(t, func() bool {
+			return strings.Count(child.log.String(), "Checking whether to reconcile topic") >= 2
+		}, time.Until(deadline), 20*time.Millisecond)
+		require.GreaterOrEqual(t, startupFailures(t, port), 1)
+		child.stop(t, syscall.SIGTERM, port)
+	})
 }
 
 func await[T any](t *testing.T, ch <-chan T) T {

@@ -49,6 +49,10 @@ func (k *KMon) Start() {
 	k.topicManager.activeIncident = k.activeIncident
 
 	k.topicManager.Start(k.rootCtx)
+	// Callbacks have stopped, but the last monitor may still be starting.
+	if m := k.currentMonitor(); m != nil {
+		m.retireGauges()
+	}
 }
 
 func (k *KMon) currentMonitor() *Monitor {
@@ -90,7 +94,7 @@ func (k *KMon) doneReconcilingCallback(numPartitions int) {
 	if k.beforeMonitorLaunch != nil {
 		k.beforeMonitorLaunch(monitor)
 	}
-	k.monitor.Store(monitor)
+	k.publishMonitor(monitorCtx, monitor)
 	go func() {
 		defer k.monitorWG.Done()
 		monitor.Start(monitorCtx)

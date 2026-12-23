@@ -16,9 +16,21 @@ type quantilePair struct {
 // Serialize ownership transfers and retirement across monitors sharing labels.
 var (
 	gaugesMu        sync.Mutex
+	presenceOwner   *Monitor
 	quantileOwners  = make(map[quantilePair]*Monitor)
 	freshnessOwners = make(map[string]*Monitor)
 )
+
+// Only managed monitors claim presence, before the launch goroutine runs.
+func (k *KMon) publishMonitor(ctx context.Context, m *Monitor) {
+	gaugesMu.Lock()
+	defer gaugesMu.Unlock()
+	k.monitor.Store(m)
+	if !m.gaugesRetired && ctx.Err() == nil {
+		presenceOwner = m
+		monitorPresent.Set(1)
+	}
+}
 
 // Run before starting any workers, including those sending warmup probes.
 func (m *Monitor) startFreshness(ctx context.Context) {
@@ -71,6 +83,10 @@ func (m *Monitor) retireGauges() {
 		return
 	}
 	m.gaugesRetired = true
+	if presenceOwner == m {
+		presenceOwner = nil
+		monitorPresent.Set(0)
+	}
 	for pair := range quantileOwners {
 		m.deleteQuantilesLocked(pair)
 	}
@@ -84,6 +100,18 @@ func (m *Monitor) retireGauges() {
 }
 
 var (
+	monitorPresent = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "kmon_monitor_present",
+		Help: "1 while a managed monitor is installed, including warmup and stalls",
+	})
+	reconciliationFailures = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kmon_reconciliation_failures_total",
+		Help: "Total number of failed topic reconciliation passes",
+	})
+	lastSuccessfulReconciliation = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "kmon_last_successful_reconciliation_timestamp_seconds",
+		Help: "Unix time in seconds of the last successful topic reconciliation, or 0 before the first success",
+	})
 	PartitionActive = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kmon_partition_active",

@@ -75,7 +75,7 @@ Two gauges on `/metrics` stay visible when latency windows expire.
 
 Both gauges use only the `partition` label. In mirror mode, progress from any source updates the single series at `partition="0"`. Warmup records, failed probes and fetch errors never advance the timestamp. A record received before acknowledgement counts only after timely producer success and retains its original poll time.
 
-This example Prometheus rule detects a stall even after the latency gauges disappear.
+Use separate Prometheus alerts for stalled partitions and a missing monitor. Alert on failed scrapes separately with `up{job="kmon"} == 0` (adjust the job name to match your scrape configuration).
 
 ```yaml
 - alert: KmonConsumptionStalled
@@ -83,11 +83,21 @@ This example Prometheus rule detects a stall even after the latency gauges disap
     (time() - kmon_last_successful_consume_timestamp_seconds > 30)
     and on (job, instance, partition) (kmon_partition_active == 1)
   for: 30s
+
+- alert: KmonMonitorAbsent
+  expr: kmon_monitor_present == 0
+  for: 1m
 ```
 
-The initial zero makes the condition true immediately. The 30-second hold allows time for warmup and the first successful scrape. After a success, a stall must last about 60 seconds to fire, plus any evaluation delay. Adjust both durations for the sampling and scrape intervals and any expected mirror delay.
+The initial zero consume timestamp makes the stall condition true immediately. The 30-second hold allows time for warmup and the first successful scrape. After a success, a stall must last about 60 seconds to fire, plus any evaluation delay. Adjust both durations for the sampling and scrape intervals and any expected mirror delay.
 
-Stopping or withdrawing a monitor removes both gauges. A replacement starts at zero. Renewing only the mirror consumer preserves the timestamp. Alert separately on failed scrapes and prolonged periods with no active partitions during repair.
+Stopping or withdrawing a monitor removes both partition gauges. A replacement starts with zero consume timestamps. Renewing only the mirror consumer preserves the timestamp.
+
+Three unlabelled process metrics start at zero and are available on `/metrics` even before Kafka responds. Monitor replacement preserves reconciliation history.
+
+- `kmon_monitor_present` is 1 while a monitor is installed, including warmup and stalls. It is 0 before installation, during repair after withdrawal and on stop.
+- `increase(kmon_reconciliation_failures_total[5m])` shows failed reconciliation passes over the last five minutes. Each failed pass counts once, regardless of retries within it. A check can fail while the current monitor keeps sampling.
+- `kmon_last_successful_reconciliation_timestamp_seconds` is the Unix time of the last successful check. Zero means reconciliation has never succeeded. Scheduled checks are normally an hour apart. Successful checks update the timestamp even when nothing changes or a broker is offline.
 
 ### How capacity and recovery work
 
@@ -115,6 +125,7 @@ golangci-lint version
 # Process startup, serving failures and graceful shutdown
 go test -count=1 -run '^(TestProcess|TestServeLifecycle)$' .
 go test -race -count=5 -run '^TestServeLifecycle$' .
+go test -race -count=20 -run '^(TestReconciliationMetrics|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
 
 # Sustained outage and five-slot recovery regressions (no Kafka required)
 go test -count=1 -v -run '^(TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon
