@@ -89,12 +89,12 @@ func NewTopicManagerFromConfig(cfg *config.KMonConfig) (*TopicManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateProducerConfig(cfg.ProducerKafkaConfig); err != nil {
+	if err := validateProducerConfig(cfg.ProducerKafkaConfig, cfg.ProducerMonitoringTopic); err != nil {
 		return nil, err
 	}
 	client, err := clients.GetFranzGoClient(cfg.ProducerKafkaConfig)
 	if err != nil {
-		return nil, fmt.Errorf("producerKafkaConfig: %w", err)
+		return nil, errors.New("producerKafkaConfig: invalid Kafka admin client options")
 	}
 
 	admin := kafkaTopicAdmin{

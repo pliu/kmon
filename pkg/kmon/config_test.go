@@ -16,7 +16,18 @@ func TestMissingProducerConfig(t *testing.T) {
 	data := []byte("{}")
 	cfg, err := config.GetKMonConfigFromBytes(&data)
 	require.NoError(t, err)
-	requireRejectedConfig(t, cfg, "producerKafkaConfig")
+	requireRejectedProducer(t, cfg, "producerKafkaConfig")
+}
+
+func requireRejectedProducer(t *testing.T, cfg *config.KMonConfig, field string) {
+	t.Helper()
+	tm, err := NewTopicManagerFromConfig(cfg)
+	if tm != nil {
+		t.Cleanup(tm.admin.Close)
+	}
+	require.ErrorContains(t, err, field)
+	require.Nil(t, tm)
+	requireRejectedConfig(t, cfg, field)
 }
 
 func requireRejectedConfig(t *testing.T, cfg *config.KMonConfig, field string) {
@@ -35,6 +46,61 @@ func requireRejectedConfig(t *testing.T, cfg *config.KMonConfig, field string) {
 	require.Nil(t, m)
 }
 
+func TestProducerTopic(t *testing.T) {
+	for _, mode := range []struct {
+		name   string
+		fields string
+	}{
+		{"ordinary", `"consumerMonitoringTopic":"unused/name"`},
+		{"mirror", `"consumerKafkaConfig":{"seedBrokers":["127.0.0.1:29092"]},"consumerMonitoringTopic":"mirror.probe-1"`},
+	} {
+		for _, tc := range []struct {
+			name, topic string
+			omit, valid bool
+		}{
+			{name: "missing", omit: true},
+			{name: "empty", topic: ""},
+			{name: "dot", topic: "."},
+			{name: "double dot", topic: ".."},
+			{name: "whitespace", topic: " probe "},
+			{name: "slash", topic: "bad/name"},
+			{name: "non-ASCII", topic: "café"},
+			{name: "too long", topic: strings.Repeat("a", 250)},
+			{name: "single character", topic: "Z", valid: true},
+			{name: "punctuation", topic: "._-9", valid: true},
+			{name: "maximum length", topic: strings.Repeat("a", 249), valid: true},
+		} {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				fields := mode.fields
+				if !tc.omit {
+					fields += `,"producerMonitoringTopic":` + strconv.Quote(tc.topic)
+				}
+				data := []byte(`{"producerKafkaConfig":{"seedBrokers":["127.0.0.1:19092"]},` + fields + `}`)
+				cfg, err := config.GetKMonConfigFromBytes(&data)
+				require.NoError(t, err)
+				if !tc.valid {
+					requireRejectedProducer(t, cfg, "producerMonitoringTopic")
+					return
+				}
+
+				k, err := NewKMonFromConfig(cfg, context.Background())
+				require.NoError(t, err)
+				t.Cleanup(k.topicManager.admin.Close)
+				require.Equal(t, tc.topic, k.topicManager.topicName)
+				tm, err := NewTopicManagerFromConfig(cfg)
+				require.NoError(t, err)
+				t.Cleanup(tm.admin.Close)
+				require.Equal(t, tc.topic, tm.topicName)
+				m, err := NewMonitorFromConfig(cfg, 1)
+				require.NoError(t, err)
+				t.Cleanup(m.closeClients)
+				require.Equal(t, tc.topic, m.producerTopic)
+				require.Equal(t, mode.name == "mirror", m.isMirror)
+			})
+		}
+	}
+}
+
 func TestTickerIntervals(t *testing.T) {
 	cfg := config.KMonConfig{
 		ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:19092"}},
@@ -49,19 +115,27 @@ func TestTickerIntervals(t *testing.T) {
 			NewMonitorWithClients(client, "probe", client, "id", 1, time.Second, -time.Second, false)
 		})
 	})
-	t.Run("defaults", func(t *testing.T) {
-		_, window, err := validateMonitorConfig(&cfg)
-		require.NoError(t, err)
-		require.Equal(t, time.Minute, window)
-		k, err := NewKMonFromConfig(&cfg, context.Background())
-		require.NoError(t, err)
-		t.Cleanup(k.topicManager.admin.Close)
-		require.Equal(t, time.Hour, k.topicManager.reconciliationInterval)
-		m, err := NewMonitorFromConfig(&cfg, 1)
-		require.NoError(t, err)
-		t.Cleanup(m.closeClients)
-		require.Equal(t, 100*time.Millisecond, m.sampleFrequency)
-	})
+	for _, tc := range []struct{ name, fields string }{
+		{"omitted", ""},
+		{"zero", `,"sampleFrequencyMs":0,"statsWindowSeconds":0,"topicReconciliationFrequencyMin":0`},
+	} {
+		t.Run("defaults/"+tc.name, func(t *testing.T) {
+			data := []byte(`{"producerKafkaConfig":{"seedBrokers":["127.0.0.1:19092"]},"producerMonitoringTopic":"probe"` + tc.fields + `}`)
+			cfg, err := config.GetKMonConfigFromBytes(&data)
+			require.NoError(t, err)
+			_, window, err := validateMonitorConfig(cfg)
+			require.NoError(t, err)
+			require.Equal(t, time.Minute, window)
+			k, err := NewKMonFromConfig(cfg, context.Background())
+			require.NoError(t, err)
+			t.Cleanup(k.topicManager.admin.Close)
+			require.Equal(t, time.Hour, k.topicManager.reconciliationInterval)
+			m, err := NewMonitorFromConfig(cfg, 1)
+			require.NoError(t, err)
+			t.Cleanup(m.closeClients)
+			require.Equal(t, 100*time.Millisecond, m.sampleFrequency)
+		})
+	}
 	for _, tc := range []struct {
 		field string
 		unit  time.Duration
@@ -103,19 +177,18 @@ func TestTickerIntervals(t *testing.T) {
 }
 
 func TestProducerSeeds(t *testing.T) {
-	for _, seeds := range [][]string{nil, {""}, {":9092"}, {"[]:9092"}, {"user@broker:9092"}, {"broker1,broker2:9092"}} {
+	for _, seeds := range [][]string{
+		nil, {""}, {":9092"}, {"[]:9092"}, {"user@broker:9092"}, {"broker1,broker2:9092"},
+		{"broker:0"}, {"broker:65536"}, {"broker:invalid"},
+	} {
 		t.Run(strings.Join(seeds, ","), func(t *testing.T) {
 			cfg := &config.KMonConfig{
 				ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: seeds},
 				ProducerMonitoringTopic: "source",
 			}
-			tm, err := NewTopicManagerFromConfig(cfg)
-			if tm != nil {
-				t.Cleanup(tm.admin.Close)
-			}
-			require.ErrorContains(t, err, "producerKafkaConfig")
-			require.Nil(t, tm)
-			requireRejectedConfig(t, cfg, "producerKafkaConfig")
+			requireRejectedProducer(t, cfg, "producerKafkaConfig.seedBrokers")
+			cfg.ProducerMonitoringTopic = ""
+			requireRejectedProducer(t, cfg, "producerKafkaConfig.seedBrokers")
 		})
 	}
 }

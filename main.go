@@ -61,7 +61,7 @@ func run(ctx context.Context, path string, port int) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse config file: %w", err)
 	}
-	fmt.Printf("Using config from %s: %s\n", path, cfg.String())
+	log.Info().Msgf("Using config from %s", path)
 
 	srv := &http.Server{}
 	return listenAndRun(ctx, fmt.Sprintf(":%d", port), srv, func(root context.Context) (func(), error) {

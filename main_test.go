@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,14 +57,26 @@ type childProcess struct {
 	err  error // read only after done closes
 }
 
-func launch(t *testing.T, binary string, seed string, port int, timeout time.Duration) *childProcess {
+func processConfig(seed string, mirror bool) config.KMonConfig {
+	cfg := config.KMonConfig{
+		ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{seed}},
+		ProducerMonitoringTopic: "process-test",
+	}
+	if mirror {
+		cfg.ConsumerKafkaConfig = &config.KafkaConfig{SeedBrokers: []string{seed}}
+		cfg.ConsumerMonitoringTopic = "private-destination"
+	}
+	return cfg
+}
+
+func launch(t *testing.T, binary string, cfg config.KMonConfig, port int, timeout time.Duration, args ...string) *childProcess {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := fmt.Sprintf(`{"producerKafkaConfig":{"seedBrokers":[%q]},"producerMonitoringTopic":"process-test"}`, seed)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "test.json"), []byte(cfg), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "test.json"), []byte(cfg.String()), 0600))
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	cmd := exec.CommandContext(ctx, binary, "-config.path", "test.json", "-metrics.port", strconv.Itoa(port))
+	args = append([]string{"-config.path", "test.json", "-metrics.port", strconv.Itoa(port)}, args...)
+	cmd := exec.CommandContext(ctx, binary, args...)
 	child := &childProcess{cmd: cmd, done: make(chan struct{})}
 	cmd.Dir = dir
 	cmd.Stdout, cmd.Stderr = &child.log, &child.log
@@ -240,33 +253,105 @@ func TestProcess(t *testing.T) {
 	output, err := build.CombinedOutput()
 	require.NoError(t, err, "%s", output)
 
-	checkBindFailure := func(t *testing.T, port int, cause string) {
+	checkFailure := func(t *testing.T, child *childProcess, seed *net.TCPListener) string {
 		t.Helper()
-		seed := listenTCP(t, "127.0.0.1:0")
-		child := launch(t, binary, seed.Addr().String(), port, 15*time.Second)
 		var exit *exec.ExitError
 		require.ErrorAs(t, child.wait(t, 3*time.Second), &exit)
-		require.Positive(t, exit.ExitCode())
+		require.Equal(t, 1, exit.ExitCode())
 		logs := child.log.String()
-		require.Contains(t, logs, fmt.Sprintf(":%d", port))
-		require.Contains(t, logs, cause)
+		require.Contains(t, logs, "test.json")
+		require.NotContains(t, logs, seed.Addr().String())
 		for _, msg := range []string{"Starting Prometheus", "kmon started", "reconcile topic", "Starting monitor instance"} {
 			require.NotContains(t, logs, msg)
 		}
 		require.Zero(t, seedConnections(t, seed))
+		return logs
+	}
+	checkBindFailure := func(t *testing.T, port int, cause string, topic string) {
+		t.Helper()
+		seed := listenTCP(t, "127.0.0.1:0")
+		cfg := processConfig(seed.Addr().String(), false)
+		cfg.ProducerMonitoringTopic = topic
+		child := launch(t, binary, cfg, port, 15*time.Second)
+		logs := checkFailure(t, child, seed)
+		require.Contains(t, logs, fmt.Sprintf(":%d", port))
+		require.Contains(t, logs, cause)
+		require.NotContains(t, logs, "producerMonitoringTopic")
 	}
 	t.Run("collision", func(t *testing.T) {
 		held := listenTCP(t, ":0")
-		checkBindFailure(t, held.Addr().(*net.TCPAddr).Port, syscall.EADDRINUSE.Error())
+		port := held.Addr().(*net.TCPAddr).Port
+		checkBindFailure(t, port, syscall.EADDRINUSE.Error(), "process-test")
+		checkBindFailure(t, port, syscall.EADDRINUSE.Error(), "invalid/topic")
 	})
 	t.Run("invalid port", func(t *testing.T) {
-		checkBindFailure(t, 70000, "invalid port")
+		checkBindFailure(t, 70000, "invalid port", "process-test")
 	})
 
-	for _, sig := range []os.Signal{syscall.SIGTERM, os.Interrupt} {
-		t.Run(sig.String(), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, field, secret string
+		mirror              bool
+		change              func(*config.KMonConfig)
+	}{
+		{"empty source", "producerMonitoringTopic", "private-destination", true, func(c *config.KMonConfig) {
+			c.ProducerMonitoringTopic = ""
+		}},
+		{"invalid source", "producerMonitoringTopic", "private-source", false, func(c *config.KMonConfig) {
+			c.ProducerMonitoringTopic = "private-source/name"
+		}},
+		{"long mirror source", "producerMonitoringTopic", "private-source", true, func(c *config.KMonConfig) {
+			c.ProducerMonitoringTopic = "private-source" + strings.Repeat("x", 250-len("private-source"))
+		}},
+		{"destination", "consumerMonitoringTopic", "private-destination", true, func(c *config.KMonConfig) {
+			c.ConsumerMonitoringTopic = "private-destination/name"
+		}},
+		{"host", "producerKafkaConfig.seedBrokers", "private-host", false, func(c *config.KMonConfig) {
+			c.ProducerKafkaConfig.SeedBrokers = append(c.ProducerKafkaConfig.SeedBrokers, "private-host@broker")
+		}},
+		{"port", "consumerKafkaConfig.seedBrokers", "private-port", true, func(c *config.KMonConfig) {
+			c.ConsumerKafkaConfig.SeedBrokers = []string{"127.0.0.1:private-port"}
+		}},
+		{"sample", "sampleFrequencyMs", "-731943", false, func(c *config.KMonConfig) {
+			c.SampleFrequencyMs = -731943
+		}},
+		{"window", "statsWindowSeconds", "-841952", true, func(c *config.KMonConfig) {
+			c.StatsWindowSeconds = -841952
+		}},
+		{"reconciliation", "topicReconciliationFrequencyMin", "987654321", false, func(c *config.KMonConfig) {
+			c.TopicReconciliationFrequencyMin = 987654321
+		}},
+	} {
+		for _, debug := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/debug=%t", tc.name, debug), func(t *testing.T) {
+				seed := listenTCP(t, "127.0.0.1:0")
+				cfg := processConfig(seed.Addr().String(), tc.mirror)
+				tc.change(&cfg)
+				l := listenTCP(t, ":0")
+				port := l.Addr().(*net.TCPAddr).Port
+				require.NoError(t, l.Close())
+				child := launch(t, binary, cfg, port, 15*time.Second, fmt.Sprintf("-debug=%t", debug))
+				logs := checkFailure(t, child, seed)
+				require.Contains(t, logs, tc.field)
+				require.NotContains(t, logs, tc.secret)
+				require.NotContains(t, logs, "process-test")
+				listenTCP(t, ":"+strconv.Itoa(port))
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		sig           os.Signal
+		mirror, debug bool
+	}{
+		{syscall.SIGTERM, false, false},
+		{os.Interrupt, false, true},
+		{syscall.SIGTERM, true, true},
+		{os.Interrupt, true, false},
+	} {
+		t.Run(fmt.Sprintf("%s/mirror=%t", tc.sig, tc.mirror), func(t *testing.T) {
 			seed := listenTCP(t, "127.0.0.1:0")
-			child := launch(t, binary, seed.Addr().String(), 0, 15*time.Second)
+			cfg := processConfig(seed.Addr().String(), tc.mirror)
+			child := launch(t, binary, cfg, 0, 15*time.Second, fmt.Sprintf("-debug=%t", tc.debug))
 			// Read the beginning of a real Kafka request and leave it unanswered.
 			require.NoError(t, seed.SetDeadline(time.Now().Add(4*time.Second)))
 			conn, err := seed.Accept()
@@ -280,7 +365,12 @@ func TestProcess(t *testing.T) {
 			for range 3 {
 				require.Zero(t, startupFailures(t, port))
 			}
-			child.stop(t, sig, port)
+			child.stop(t, tc.sig, port)
+			logs := child.log.String()
+			require.Contains(t, logs, "test.json")
+			require.NotContains(t, logs, seed.Addr().String())
+			require.NotContains(t, logs, cfg.ProducerMonitoringTopic)
+			require.NotContains(t, logs, "private-destination")
 		})
 	}
 	t.Run("unreachable seed", func(t *testing.T) {
@@ -290,7 +380,7 @@ func TestProcess(t *testing.T) {
 
 		const retryBudget = time.Minute + 5*time.Second + 3*time.Second
 		deadline := time.Now().Add(retryBudget)
-		child := launch(t, binary, addr, 0, retryBudget+10*time.Second)
+		child := launch(t, binary, processConfig(addr, false), 0, retryBudget+10*time.Second)
 		port := child.metricsPort(t)
 		require.Eventually(t, func() bool {
 			return strings.Contains(child.log.String(), "failed to reconcile topic - retrying")

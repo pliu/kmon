@@ -10,6 +10,8 @@ Once setup succeeds, `/metrics` can answer while kmon is still waiting for Kafka
 
 ## Topic ownership and recovery
 
+`producerMonitoringTopic` is required in ordinary and mirror modes. Use 1 to 249 ASCII letters, digits, periods, underscores or hyphens. The names `.` and `..` are reserved. kmon does not trim whitespace. Existing configurations with a missing or invalid producer topic now fail at startup before kmon contacts Kafka. The same rules apply to `consumerMonitoringTopic` when `consumerKafkaConfig` is set. Otherwise kmon ignores the destination name.
+
 Reserve `producerMonitoringTopic` exclusively for one kmon instance. **A confirmed incompatible topic can be deleted and recreated.** Grant the producer principal `DescribeConfigs` on this topic so kmon can check its effective settings at startup. If Kafka denies the read or returns incomplete or invalid settings, kmon leaves the topic untouched and retries after five seconds.
 
 On a healthy or degraded restart, kmon reuses the existing log and preserves its Kafka topic ID, records and partition order when both conditions hold.
@@ -141,6 +143,10 @@ golangci-lint version
 go test -count=1 -run '^(TestProcess|TestServeLifecycle|TestHealthHandlers)$' .
 go test -race -count=5 -run '^TestServeLifecycle$' .
 go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadiness|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
+
+# Configuration validation and client construction
+go test -count=1 -run '^(TestProducerTopic|TestMissingProducerConfig|TestProducerSeeds|TestMirrorConfig|TestTickerIntervals|TestServiceConfigSnapshot|TestProbeClients)$' ./pkg/kmon
+go test -race -count=1 -run '^(TestProducerTopic|TestServiceConfigSnapshot)$' ./pkg/kmon
 
 # Sustained outage and five-slot recovery regressions (no Kafka required)
 go test -count=1 -v -run '^(TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon

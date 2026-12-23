@@ -2,7 +2,7 @@ package kmon
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -123,7 +123,7 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 	if err != nil {
 		return nil, err
 	}
-	if err := validateProducerConfig(cfg.ProducerKafkaConfig); err != nil {
+	if err := validateProducerConfig(cfg.ProducerKafkaConfig, cfg.ProducerMonitoringTopic); err != nil {
 		return nil, err
 	}
 	capacity := defaultProbeCapacity(partitions)
@@ -134,7 +134,7 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 	}
 	producerClient, err := clients.GetProbeClient(cfg.ProducerKafkaConfig, capacity, probeDeliveryBudget, consumeTopics...)
 	if err != nil {
-		return nil, fmt.Errorf("producerKafkaConfig: %w", err)
+		return nil, errors.New("producerKafkaConfig: invalid Kafka probe client options")
 	}
 	var consumerClient clients.KgoClient = producerClient
 	var consumerFactory func() (clients.KgoClient, error)
@@ -142,7 +142,11 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 		destination := cfg.ConsumerMonitoringTopic
 		consumerConfig := cloneKafkaConfig(cfg.ConsumerKafkaConfig)
 		consumerFactory = func() (clients.KgoClient, error) {
-			return clients.GetFranzGoClient(consumerConfig, destination)
+			client, err := clients.GetFranzGoClient(consumerConfig, destination)
+			if err != nil {
+				return nil, errors.New("consumerKafkaConfig: invalid Kafka consumer client options")
+			}
+			return client, nil
 		}
 		consumerClient, err = consumerFactory()
 		if err != nil {
