@@ -4,14 +4,22 @@ A Kafka monitoring tool written in Go to provide insights into Kafka cluster per
 
 ## Topic ownership and recovery
 
-Reserve `producerMonitoringTopic` exclusively for kmon. **Initial provisioning can delete an existing topic**, even if its size is correct. The manager creates one single-replica partition per broker with `min.insync.replicas=1`, `LogAppendTime` and 30-minute retention. Each monitor has a fixed partition count and a unique UUID used as its probe key. Kafka assigns a separate topic ID to the log behind the name.
+Reserve `producerMonitoringTopic` exclusively for one kmon instance. **A confirmed incompatible topic can be deleted and recreated.** Grant the producer principal `DescribeConfigs` on this topic so kmon can check its effective settings at startup. If Kafka denies the read or returns incomplete or invalid settings, kmon leaves the topic untouched and retries after five seconds.
+
+On a healthy or degraded restart, kmon reuses the existing log and preserves its Kafka topic ID, records and partition order when both conditions hold.
+
+- There is one partition per discovered broker and one replica per partition. The assignments cover every broker ID exactly once, including known offline brokers, in any order.
+- The effective settings are `message.timestamp.type=LogAppendTime`, `min.insync.replicas=1` and `retention.ms=1800000` (30 minutes). Inherited values count.
+
+To restart, stop the previous instance, keep the producer topic in place and start kmon with the same name and reachable seed brokers. Verify that the Kafka topic ID stays the same and that probes resume after warmup. Each process starts a fresh monitor with its own UUID as the probe key and empty latency windows. If the assignment or settings are incompatible, kmon waits for healthy, consistent metadata before correction. A missing topic requires creation at the full discovered size, which can fail until an offline broker returns.
 
 On each create, kmon assigns partitions starting at zero in ascending numeric order of broker ID. For broker IDs 11, 2 and 7, partitions 0, 1 and 2 have sole replicas on brokers 2, 7 and 11 respectively. The first creation after an upgrade can differ from an older layout. The rule applies automatically to future creates. No manual recreation is needed.
 
 Once running, kmon checks the producer topic ID, partition count and broker membership every 60 minutes by default (`topicReconciliationFrequencyMin`). In ordinary mode a fetch reporting `UNKNOWN_TOPIC_ID` triggers an early identity check. Scheduled checks still detect a replacement if no fetch error surfaces.
 
 - After confirming absence, the manager recreates the topic with managed settings. A failed metadata request alone cannot establish absence.
-- If the ID changes while the partition count remains correct and the broker set stays the same, kmon adopts the replacement in place, preserving its records, settings and replica placement. Placement alone never triggers a repair or monitor replacement. A confirmed wrong count or broker membership change can trigger deletion and reprovisioning.
+- If the ID changes while the partition count remains correct and the broker set stays the same, kmon adopts the replacement in place, preserving its records, settings and replica placement. This includes replicated layouts. A fresh process checks startup compatibility again.
+- Placement changes alone leave a running monitor in place. A confirmed wrong count or broker membership change can trigger deletion and reprovisioning once the cluster is healthy.
 - Rechecking the same state keeps the monitor UUID. When a monitor stops or the manager withdraws it after confirming a change, kmon immediately clears that monitor's latency gauges, including those for removed partitions. They stay absent throughout repair.
 - A replacement starts with a fresh monitor UUID and empty latency windows. Each new monitor sends an initial batch and warms up for **three seconds** before polling, periodic sampling and quantile refreshes begin. Probes sent during warmup contribute producer results only. Their buffered records are excluded from consume counts and latency windows so the wait does not inflate Kafka latency. Defaults are 100 ms between batches and a 60-second statistics window.
 
@@ -38,7 +46,9 @@ Every second, kmon checks the acknowledgement, producer-to-broker, broker-to-con
 
 For example, suppose `statsWindowSeconds` is 5 (default 60) and refreshes fall on whole seconds. A final sample added at second 0 still counts at second 5. Without another sample, the pair disappears at second 6. Sample age starts when kmon adds the sample to the window. The separate five-second producer delivery deadline starts at probe admission. Scrape timing can delay when you see a change. Removing gauges leaves Prometheus history intact.
 
-For an already running monitor with stable topology, reachable partitions can continue to make progress during a broker outage. All four success and failure counters remain cumulative within the process across window expiry and monitor replacement. In ordinary mode, compare their rates or deltas over the same interval on the affected partition and healthy peers.
+Reachable partitions can keep sampling during a broker outage, even when kmon starts with a leader unavailable. In that case kmon needs a stable nonzero topic ID, confirmed assignments and at least one usable leader on a live broker. It keeps every physical index active. If partition 1 is offline at startup, partitions 0 and 2 keep their numbers. Partition 1 starts with a zero last-consume timestamp and no latency samples. Restore the broker and watch for fresh probes on partition 1. Recovery preserves the topic ID, monitor UUID, clients and existing windows.
+
+All four success and failure counters remain cumulative within the process across window expiry and monitor replacement. In ordinary mode, compare their rates or deltas over the same interval on the affected partition and healthy peers.
 
 - On partition 1, `kmon_produce_message_failure_count{partition="1"}` rises while `kmon_produce_message_count{partition="1"}` and `kmon_consume_message_count{partition="1"}` flatten.
 - On healthy peers such as partitions 0 and 2, both `kmon_produce_message_count` and `kmon_consume_message_count` keep increasing.

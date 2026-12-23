@@ -29,15 +29,7 @@ func testScheduledReplacement(t *testing.T) {
 			ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:19092"}},
 		},
 	}
-	withdraw, install := tm.changeDetectedCallback, tm.doneReconcilingCallback
-	tm.changeDetectedCallback = func() {
-		withdraw()
-		k.changeDetectedCallback()
-	}
-	tm.doneReconcilingCallback = func(n int) {
-		install(n)
-		k.doneReconcilingCallback(n)
-	}
+	s.bindService(k)
 
 	a, b := kadm.TopicID{1}, kadm.TopicID{2}
 	s.see(namedRead(kadm.TopicDetail{Topic: identityTopic, Err: kerr.UnknownTopicOrPartition}), 5)
@@ -108,6 +100,7 @@ func testScheduledReplacement(t *testing.T) {
 }
 
 func testTopicRepairs(t *testing.T) {
+	t.Run("startup correction", testStartupCorrection)
 	ctx := context.Background()
 	idA, idB, idC := kadm.TopicID{1}, kadm.TopicID{2}, kadm.TopicID{3}
 	a := namedRead(visibleTopic(idA, 2))

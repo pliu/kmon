@@ -219,6 +219,7 @@ func TestTopicIdentity(t *testing.T) {
 		t.Run("permanent error", func(t *testing.T) {
 			s := newTopicScript()
 			s.see(a, 1)
+			s.configReplies = []configReply{matchingSettings()}
 			s.see(denied, 1)
 			err := s.pass(t, ctx)
 			require.ErrorIs(t, err, kerr.TopicAuthorizationFailed)
@@ -246,6 +247,8 @@ func TestTopicIdentity(t *testing.T) {
 	})
 
 	t.Run("broker discovery", testTopicBrokerDiscovery)
+	t.Run("startup reuse", testStartupReuse)
+	t.Run("startup settings", testStartupSettings)
 	t.Run("scheduled replacement", testScheduledReplacement)
 	t.Run("incident retries", testIncidentRetries)
 	t.Run("incident failure delay", testIncidentFailureDelay)

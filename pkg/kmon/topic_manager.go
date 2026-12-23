@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 type topicAdmin interface {
 	kmsg.Requestor
 	ListTopics(context.Context, ...string) (kadm.TopicDetails, error)
+	DescribeTopicConfigs(context.Context, ...string) (kadm.ResourceConfigs, error)
 	ListBrokers(context.Context) (kadm.BrokerDetails, error)
 	DeleteTopic(context.Context, string) (kadm.DeleteTopicResponse, error)
 	Close()
@@ -46,8 +48,15 @@ func (a kafkaTopicAdmin) DeleteTopic(ctx context.Context, name string) (kadm.Del
 }
 
 type pendingRepair struct {
-	brokers   *set.Set[int32]
-	removalID *kadm.TopicID // A pending legacy name deletion has a non-nil zero ID.
+	brokers *set.Set[int32]
+	removal *removalTarget
+}
+
+// A legacy removal has a zero ID. Keep the stricter startup policy tied
+// to this target so it cannot follow the name to a different winner.
+type removalTarget struct {
+	id      kadm.TopicID
+	startup bool
 }
 
 // TODO: Figure out how topic manager manages topics across clusters for cross-cluster measurement
@@ -328,12 +337,29 @@ func (tm *TopicManager) handleCreateResponse(resp *kmsg.CreateTopicsResponse, er
 	return nil
 }
 
+const (
+	timestampKey = "message.timestamp.type"
+	minISRKey    = "min.insync.replicas"
+	retentionKey = "retention.ms"
+)
+
+type topicSettings struct {
+	timestamp string
+	minISR    int64
+	retention int64
+}
+
+func managedSettings() topicSettings {
+	return topicSettings{timestamp: "LogAppendTime", minISR: 1, retention: 1800000}
+}
+
 func (tm *TopicManager) generateTopicConfigs() []kmsg.CreateTopicsRequestTopicConfig {
+	settings := managedSettings()
 	topicConfigs := []kmsg.CreateTopicsRequestTopicConfig{}
 	configs := map[string]string{
-		"message.timestamp.type": "LogAppendTime",
-		"min.insync.replicas":    "1",
-		"retention.ms":           "1800000",
+		timestampKey: settings.timestamp,
+		minISRKey:    strconv.FormatInt(settings.minISR, 10),
+		retentionKey: strconv.FormatInt(settings.retention, 10),
 	}
 	for k, v := range configs {
 		topicConfig := kmsg.NewCreateTopicsRequestTopicConfig()
@@ -342,6 +368,51 @@ func (tm *TopicManager) generateTopicConfigs() []kmsg.CreateTopicsRequestTopicCo
 		topicConfigs = append(topicConfigs, topicConfig)
 	}
 	return topicConfigs
+}
+
+// Only the effective top-level values matter, including inherited defaults.
+// Do not include the response, broker message or numeric parse errors in logs.
+func (tm *TopicManager) readTopicSettings(ctx context.Context) (topicSettings, error) {
+	if err := ctx.Err(); err != nil {
+		return topicSettings{}, err
+	}
+	resources, err := tm.admin.DescribeTopicConfigs(ctx, tm.topicName)
+	if err != nil {
+		return topicSettings{}, fmt.Errorf("describe topic configs: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return topicSettings{}, err
+	}
+	if len(resources) != 1 || resources[0].Name != tm.topicName {
+		return topicSettings{}, errors.New("describe topic configs: expected exactly the managed topic")
+	}
+	if err := resources[0].Err; err != nil {
+		return topicSettings{}, fmt.Errorf("describe topic configs: resource error: %w", err)
+	}
+
+	values := make(map[string]string, 3)
+	for _, entry := range resources[0].Configs {
+		switch entry.Key {
+		case timestampKey, minISRKey, retentionKey:
+			if _, seen := values[entry.Key]; seen || entry.Sensitive || entry.Value == nil {
+				return topicSettings{}, fmt.Errorf("describe topic configs: duplicate or unreadable %s", entry.Key)
+			}
+			values[entry.Key] = *entry.Value
+		}
+	}
+	timestamp := values[timestampKey]
+	if timestamp != managedSettings().timestamp && timestamp != "CreateTime" {
+		return topicSettings{}, fmt.Errorf("describe topic configs: missing or invalid %s", timestampKey)
+	}
+	minISR, err := strconv.ParseInt(values[minISRKey], 10, 32)
+	if err != nil || minISR < 1 {
+		return topicSettings{}, fmt.Errorf("describe topic configs: missing or invalid %s", minISRKey)
+	}
+	retention, err := strconv.ParseInt(values[retentionKey], 10, 64)
+	if err != nil || retention < -1 {
+		return topicSettings{}, fmt.Errorf("describe topic configs: missing or invalid %s", retentionKey)
+	}
+	return topicSettings{timestamp: timestamp, minISR: minISR, retention: retention}, nil
 }
 
 // Partitions are given only 1 replica to avoid the leader automatically moving if the desired primary broker is down

@@ -15,6 +15,23 @@ import (
 
 const identityTopic = "producer"
 
+type configReply struct {
+	resources kadm.ResourceConfigs
+	err       error
+}
+
+func settingsReply(timestamp, minimum, retention string) configReply {
+	return configReply{resources: kadm.ResourceConfigs{{Name: identityTopic, Configs: []kadm.Config{
+		{Key: "message.timestamp.type", Value: &timestamp},
+		{Key: "min.insync.replicas", Value: &minimum},
+		{Key: "retention.ms", Value: &retention},
+	}}}}
+}
+
+func matchingSettings() configReply {
+	return settingsReply("LogAppendTime", "1", "1800000")
+}
+
 type metadataRead struct {
 	topics kadm.TopicDetails
 	err    error
@@ -67,22 +84,27 @@ func metadataManager(t *testing.T, read metadataRead) *topicScript {
 // The manager alone consumes the script. The scheduled test inspects it
 // under reconcileMu, after the last named read of each pass.
 type topicScript struct {
-	tm             *TopicManager
-	reads          []metadataRead
-	unexpectedRead error
-	last           kadm.TopicDetails
-	brokers        kadm.BrokerDetails
-	discoveries    int
-	delays         []time.Duration
-	events         []string
-	requests       []kmsg.Request
-	reply          func(kmsg.Request) (kmsg.Response, error)
-	brokerErr      error
-	read           func(context.Context, ...string) (kadm.TopicDetails, error)
-	deleteErr      error
-	listings       map[int]kadm.TopicDetails
-	closeAdmin     func()
-	closes         int
+	tm              *TopicManager
+	reads           []metadataRead
+	configReplies   []configReply
+	configContexts  []context.Context
+	readLog         []string
+	lastReadContext context.Context
+	onConfig        func(context.Context)
+	unexpectedRead  error
+	last            kadm.TopicDetails
+	brokers         kadm.BrokerDetails
+	discoveries     int
+	delays          []time.Duration
+	events          []string
+	requests        []kmsg.Request
+	reply           func(kmsg.Request) (kmsg.Response, error)
+	brokerErr       error
+	read            func(context.Context, ...string) (kadm.TopicDetails, error)
+	deleteErr       error
+	listings        map[int]kadm.TopicDetails
+	closeAdmin      func()
+	closes          int
 }
 
 func newTopicScript() *topicScript {
@@ -114,7 +136,24 @@ func (s *topicScript) Close() {
 	}
 }
 
+func (s *topicScript) DescribeTopicConfigs(ctx context.Context, names ...string) (kadm.ResourceConfigs, error) {
+	s.readLog = append(s.readLog, "configs")
+	s.configContexts = append(s.configContexts, ctx)
+	if !slices.Equal(names, []string{identityTopic}) || len(s.configReplies) == 0 ||
+		ctx != s.lastReadContext || ctx.Err() != nil {
+		s.unexpectedRead = fmt.Errorf("unexpected config read %v", names)
+		return nil, s.unexpectedRead
+	}
+	if s.onConfig != nil {
+		s.onConfig(ctx)
+	}
+	reply := s.configReplies[0]
+	s.configReplies = s.configReplies[1:]
+	return reply.resources, reply.err
+}
+
 func (s *topicScript) ListBrokers(context.Context) (kadm.BrokerDetails, error) {
+	s.readLog = append(s.readLog, "brokers")
 	s.discoveries++
 	return s.brokers, s.brokerErr
 }
@@ -137,7 +176,11 @@ func (s *topicScript) listAt(discovery int, topics kadm.TopicDetails) {
 }
 
 func (s *topicScript) ListTopics(ctx context.Context, names ...string) (kadm.TopicDetails, error) {
-	if len(names) == 0 {
+	s.lastReadContext = ctx
+	if len(names) > 0 {
+		s.readLog = append(s.readLog, "named")
+	} else {
+		s.readLog = append(s.readLog, "listing")
 		if topics, ok := s.listings[s.discoveries]; ok {
 			delete(s.listings, s.discoveries)
 			return topics, nil
@@ -213,6 +256,7 @@ func (s *topicScript) checkReads(t *testing.T) {
 	require.NoError(t, s.unexpectedRead)
 	require.Empty(t, s.listings, "unused discovery override")
 	require.Empty(t, s.reads)
+	require.Empty(t, s.configReplies)
 	for _, d := range s.delays {
 		require.Equal(t, 200*time.Millisecond, d)
 	}

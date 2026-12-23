@@ -125,11 +125,21 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 			return nil
 		}
 
-		// Retry provisioning or a membership change only on its original
-		// log. A size mismatch must still exist, even on the same ID.
-		membershipChanged := (tm.pending == nil || tm.pending.removing(obs.id)) && !brokers.ids.Equals(tm.appliedBrokers)
-		remove := obs.present && (obs.partitions != brokers.ids.Len() || membershipChanged)
-		next, confirmed, err := pass.confirmChange(ctx, obs, brokers, remove)
+		startup := obs.present && !tm.applied.present && (tm.pending == nil ||
+			(tm.pending.removing(obs.id) && tm.pending.removal.startup))
+		if startup && brokers.presenceConflict {
+			// A name-based config read needs a corroborated starting point.
+			obs, err = pass.nextTopicObservation(ctx, true)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		change, err := tm.planChange(ctx, obs, brokers.ids, startup)
+		if err != nil {
+			return err
+		}
+		next, confirmed, err := pass.confirmChange(ctx, obs, brokers, change)
 		if err != nil {
 			return fmt.Errorf("confirm change: %w", err)
 		}
@@ -144,30 +154,31 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 		}
 		// Include even the last predecessor or legacy recheck in the veto.
 		// Confirmed absence can still be filled at the full target size.
-		if pass.degraded && (remove || brokers.ids.Len() < pass.largest ||
+		if pass.degraded && (change.remove || brokers.ids.Len() < pass.largest ||
 			(tm.pending != nil && !brokers.ids.Equals(tm.pending.brokers))) {
 			return errors.New("cannot correct topic while a target broker is offline")
+		}
+		if startup && !change.remove {
+			tm.installTopic(next.topicObservation, brokers.ids)
+			return ctx.Err()
 		}
 		if tm.pending == nil {
 			tm.pending = &pendingRepair{}
 			tm.changeDetectedCallback()
 		}
 		tm.pending.brokers = brokers.ids
-		if remove && membershipChanged {
-			id := obs.id
-			tm.pending.removalID = &id
-		}
+		tm.pending.removal = change.target
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
 		switch {
-		case remove:
+		case change.remove:
 			if err := tm.deleteTopic(ctx, obs.id); err != nil {
 				// An ambiguous name delete may have succeeded. The same
 				// name could now refer to a compatible replacement.
 				if obs.id == (kadm.TopicID{}) && !deleteRejected(err) {
-					tm.pending.removalID = nil
+					tm.pending.removal = nil
 				}
 				return fmt.Errorf("delete ID %s: %w", obs.id, err)
 			}
@@ -176,9 +187,8 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 			pass.deleted = obs.topicObservation
 			pass.targetSize = brokers.ids.Len()
 			pass.largest = pass.targetSize
-			tm.pending.removalID = nil
+			tm.pending.removal = nil
 		case !obs.present:
-			tm.pending.removalID = nil
 			if err := tm.createTopic(ctx, tm.pending.brokers); err != nil {
 				return err
 			}
@@ -196,7 +206,7 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 }
 
 func (repair *pendingRepair) removing(id kadm.TopicID) bool {
-	return repair.removalID != nil && *repair.removalID == id
+	return repair.removal != nil && repair.removal.id == id
 }
 
 func deleteRejected(err error) bool {
@@ -211,15 +221,76 @@ func (tm *TopicManager) isCurrent(obs topicObservation, brokers *set.Set[int32])
 		obs.partitions == tm.applied.partitions && (obs.id == tm.applied.id || tm.applied.id == (kadm.TopicID{}))
 }
 
-func (pass *topicPass) confirmChange(ctx context.Context, obs topicSnapshot, brokers *brokerDiscovery, remove bool) (topicSnapshot, bool, error) {
+type topicChange struct {
+	remove   bool
+	target   *removalTarget
+	mismatch *topicSettings
+}
+
+// Only an installed baseline can establish a membership change. A pending
+// correction keeps its original policy only while targeting the same log.
+func (tm *TopicManager) planChange(ctx context.Context, obs topicSnapshot, brokers *set.Set[int32], startup bool) (topicChange, error) {
+	if !obs.present {
+		return topicChange{}, nil
+	}
+	wrongCount := obs.partitions != brokers.Len()
+	if !startup {
+		membershipChanged := tm.applied.present && (tm.pending == nil || tm.pending.removing(obs.id)) &&
+			!brokers.Equals(tm.appliedBrokers)
+		if membershipChanged {
+			return topicChange{remove: true, target: &removalTarget{id: obs.id}}, nil
+		}
+		return topicChange{remove: wrongCount}, nil
+	}
+
+	correction := topicChange{remove: true, target: &removalTarget{id: obs.id, startup: true}}
+	if wrongCount || !obs.coversBrokers(brokers) {
+		return correction, nil
+	}
+	settings, err := tm.readTopicSettings(ctx)
+	if err != nil {
+		return topicChange{}, err
+	}
+	if settings != managedSettings() {
+		correction.mismatch = &settings
+		return correction, nil
+	}
+	return topicChange{}, nil
+}
+
+// With equal counts, single replicas covering the full set give exactly
+// one physical partition per broker, independent of assignment order.
+func (obs topicSnapshot) coversBrokers(brokers *set.Set[int32]) bool {
+	assigned := set.NewSet[int32]()
+	for _, p := range obs.layout {
+		if len(p.replicas) != 1 {
+			return false
+		}
+		assigned.Add(p.replicas[0])
+	}
+	return assigned.Equals(brokers)
+}
+
+func (pass *topicPass) confirmChange(ctx context.Context, obs topicSnapshot, brokers *brokerDiscovery, change topicChange) (topicSnapshot, bool, error) {
 	next, err := pass.confirmTopicState(ctx, obs, brokers)
 	if err != nil || !next.sameAssignment(obs) {
 		return next, false, err
 	}
+	// Bracket both name-based reads with corroborated metadata. Never
+	// combine a mismatch on one incarnation with evidence from another.
+	if change.mismatch != nil {
+		settings, err := pass.readTopicSettings(ctx)
+		if err != nil {
+			return topicSnapshot{}, false, err
+		}
+		if settings != *change.mismatch {
+			return topicSnapshot{}, false, errors.New("topic settings changed during confirmation")
+		}
+	}
 	// A new topic may have been missing from one of the initial reads.
 	// Require two complete matching discoveries before deleting it.
 	checks := 1
-	if remove && brokers.incomplete {
+	if change.remove && brokers.incomplete {
 		checks++
 	}
 	for range checks {
@@ -233,7 +304,7 @@ func (pass *topicPass) confirmChange(ctx context.Context, obs topicSnapshot, bro
 			next, err := pass.nextTopicObservation(ctx, true)
 			return next, false, err
 		}
-		if remove && current.incomplete {
+		if change.remove && current.incomplete {
 			return topicSnapshot{}, false, errors.New("cannot delete with incomplete broker discovery")
 		}
 		if !current.ids.Equals(brokers.ids) {
@@ -245,7 +316,7 @@ func (pass *topicPass) confirmChange(ctx context.Context, obs topicSnapshot, bro
 	case pass.ids.candidates[obs.id].predatesInstall:
 		// An entire confirmation can replay a short-lived predecessor.
 		next, err = pass.nextTopicObservation(ctx, true)
-	case remove && obs.id == (kadm.TopicID{}):
+	case change.remove && obs.id == (kadm.TopicID{}):
 		// Kafka cannot fence a legacy name deletion. Recheck the exact name.
 		next, err = pass.observeTopic(ctx)
 	default:
