@@ -69,6 +69,7 @@ type TopicManager struct {
 	previousBrokerSet       *set.Set[int32]
 	changeDetectedCallback  func()
 	doneReconcilingCallback func(int)
+	placementConfirmed      func(topicSnapshot)
 	activeIncident          func() *staleIncident
 	wake                    chan struct{}
 	newRetryTimer           func(time.Duration) (<-chan time.Time, func())
@@ -120,6 +121,7 @@ func newTopicManager(admin topicAdmin, name string, interval time.Duration) *Top
 		},
 		changeDetectedCallback:  func() {},
 		doneReconcilingCallback: func(int) {},
+		placementConfirmed:      func(topicSnapshot) {},
 		activeIncident:          func() *staleIncident { return nil },
 	}
 }

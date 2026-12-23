@@ -35,6 +35,7 @@ func (s *topicScript) bindService(k *KMon) {
 		k.doneReconcilingCallback(n)
 	}
 	s.tm.activeIncident = k.activeIncident
+	s.tm.placementConfirmed = k.placementConfirmed
 }
 
 func testStartupReuse(t *testing.T) {

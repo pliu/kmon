@@ -122,6 +122,7 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 			}
 			// Learning an ID on a legacy layout doesn't imply replacement.
 			tm.applied.id = obs.id
+			tm.placementConfirmed(obs)
 			return nil
 		}
 
@@ -159,7 +160,7 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 			return errors.New("cannot correct topic while a target broker is offline")
 		}
 		if startup && !change.remove {
-			tm.installTopic(next.topicObservation, brokers.ids)
+			tm.installTopic(next, brokers.ids)
 			return ctx.Err()
 		}
 		if tm.pending == nil {
@@ -194,7 +195,7 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 			}
 			pass.deleted = topicObservation{}
 		default:
-			tm.installTopic(next.topicObservation, tm.pending.brokers)
+			tm.installTopic(next, tm.pending.brokers)
 			return ctx.Err()
 		}
 		writtenTarget = brokers.ids
@@ -334,12 +335,13 @@ func (pass *topicPass) confirmChange(ctx context.Context, obs topicSnapshot, bro
 	return next, true, nil
 }
 
-func (tm *TopicManager) installTopic(obs topicObservation, brokers *set.Set[int32]) {
+func (tm *TopicManager) installTopic(obs topicSnapshot, brokers *set.Set[int32]) {
 	tm.doneReconcilingCallback(obs.partitions)
 	// Broker reads can arrive out of order. Only controller responses
 	// retire IDs permanently, even for a previously installed monitor.
 	tm.ids.installed(obs.id)
-	tm.applied, tm.appliedBrokers = obs, brokers
+	tm.applied, tm.appliedBrokers = obs.topicObservation, brokers
 	tm.previousBrokerSet = brokers
 	tm.pending = nil
+	tm.placementConfirmed(obs)
 }

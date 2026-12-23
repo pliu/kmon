@@ -62,7 +62,7 @@ Once running, kmon checks the producer topic ID, partition count and broker memb
 - After confirming absence, the manager recreates the topic with managed settings. A failed metadata request alone cannot establish absence.
 - If the ID changes while the partition count remains correct and the broker set stays the same, kmon adopts the replacement in place, preserving its records, settings and replica placement. This includes replicated layouts. A fresh process checks startup compatibility again.
 - Placement changes alone leave a running monitor in place. A confirmed wrong count or broker membership change can trigger deletion and reprovisioning once the cluster is healthy.
-- Rechecking the same state keeps the monitor UUID. When a monitor stops or the manager withdraws it after confirming a change, kmon immediately clears that monitor's latency gauges, including those for removed partitions. They stay absent throughout repair.
+- Rechecking the same state keeps the monitor UUID. When a monitor stops or the manager withdraws it after confirming a change, kmon immediately clears that monitor's latency, activity, last-consume and broker mapping gauges, including those for removed partitions. They stay absent throughout repair.
 - A replacement starts with a fresh monitor UUID and empty latency windows. Each new monitor sends an initial batch and warms up for **three seconds** before polling, periodic sampling and quantile refreshes begin. Probes sent during warmup contribute producer results only. Their buffered records are excluded from consume counts and latency windows so the wait does not inflate Kafka latency. Defaults are 100 ms between batches and a 60-second statistics window.
 
 In **mirror mode**, configure `consumerKafkaConfig` and `consumerMonitoringTopic`. Provision and restore the destination externally and arrange for probes to be copied with keys and values intact. On a stale destination ID, kmon renews only the consumer subscription by name. The source ID, producer, monitor UUID and windows stay in place. Supply fresh copies after renewal because the consumer starts at the end.
@@ -98,7 +98,9 @@ Success and failure counters, including the breakdown by cause, remain cumulativ
 
 Check `kmon_consume_message_failure_count` rates alongside those changes. Keep `kmon_produce_message_failure_count` for alerts covering all produce failures. Each failure also increments exactly one [cause counter](#how-capacity-and-recovery-work). Adding the total to the cause rates would double count failures. A cause that has never occurred on a partition may be absent.
 
-In ordinary mode, you can compare a partition's latency history for the same broker across topics kmon creates under the numeric ordering rule with identical broker IDs. Adding, removing or substituting IDs can change the mapping even if the broker count stays the same. External placement, reassignment or adoption can also change it with the same IDs. Check Kafka's actual partition assignments for the periods you compare before attributing history to a broker. Mirror mode combines all sources under `partition="0"`, so it cannot isolate a stalled source.
+In ordinary mode, `kmon_partition_broker_info{partition="1",broker_id="7"} 1` means broker 7 was the sole replica of partition 1 at the last confirmed full check. The mapping includes offline sole replicas and broker ID zero. Unknown and multi-replica assignments have no mapping. Mirror mode combines all sources under `partition="0"`, so that label has no single broker and cannot isolate a stalled source.
+
+Reassignment, adoption or a change in broker membership can move a partition. Use the mapping at each evaluation time when comparing history. A rolling latency window can span two placements. A change can take until the next successful full metadata check (normally every 60 minutes) plus scrape time to appear. Failed checks can extend the delay. An early identity-only check leaves the mapping unchanged. Check Kafka for the exact cutover.
 
 ### Alerting on stalled consumption
 
@@ -127,7 +129,21 @@ Use separate Prometheus alerts for stalled partitions and a missing monitor. Ale
 
 The initial zero consume timestamp makes the stall condition true immediately. The 30-second hold allows time for warmup and the first successful scrape. After a success, a stall must last about 60 seconds to fire, plus any evaluation delay. Adjust both durations for the sampling and scrape intervals and any expected mirror delay.
 
-Stopping or withdrawing a monitor removes both partition gauges. A replacement starts with zero consume timestamps. Renewing only the mirror consumer preserves the timestamp.
+Keep the detection rule above unjoined so a broker change cannot restart its 30-second hold. To investigate a stall, use this query to add `broker_id` where available. The active gauge keeps unmapped and mirror stalls in the result. If additional labels identify a target, include them in every `on` clause.
+
+```promql
+(
+  (time() - kmon_last_successful_consume_timestamp_seconds > 30)
+  and on (job, instance, partition) (kmon_partition_active == 1)
+)
+* on (job, instance, partition) group_left (broker_id)
+(
+  kmon_partition_broker_info
+  or on (job, instance, partition) (kmon_partition_active == 1)
+)
+```
+
+Stopping or withdrawing a monitor removes both freshness gauges and its broker mappings. A replacement starts with zero consume timestamps. Renewing only the mirror consumer preserves the timestamp.
 
 Three unlabelled process metrics start at zero and are available on `/metrics` even before Kafka responds. Monitor replacement preserves reconciliation history.
 
@@ -192,7 +208,7 @@ golangci-lint version
 # Process startup, serving failures and graceful shutdown
 go test -count=1 -run '^(TestProcess|TestServeLifecycle|TestHealthHandlers)$' .
 go test -race -count=5 -run '^TestServeLifecycle$' .
-go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadiness|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
+go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadiness|TestBrokerMapping|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
 
 # Configuration validation and client construction
 go test -count=1 -run '^TestJSONConfig$' ./pkg/config
@@ -342,7 +358,7 @@ trap - EXIT INT TERM HUP
 
 Allow **40 seconds** from the stop signal for operator action and matching named and listed metadata. Only the degraded service omits the stopped seed. Its **15 seconds** start before construction and include retries and the real three-second warmup. Check vectors A, B and C for positive lengths followed by two increases in every family on both peers. The offline partition stays active with zero consumption timestamp, zero window lengths, no latency gauges, no delivery or consume successes and rising produce failures. The **30 seconds** from the restore signal include reaction and broker startup. Require all leaders back, advancing consume timestamps and two positive vectors with growth across all twelve lengths on the same outage monitor UUID and Kafka ID.
 
-Verify that the degraded monitor reports `monitor_present=1 ready=true` within the same 15 seconds while its healthy peers advance.
+Verify that the degraded monitor reports `monitor_present=1 ready=true` within the same 15 seconds while its healthy peers advance. During the outage and again after recovery, compare all three `kmon_partition_broker_info` pairs with independent Kafka metadata, including the sole replica of partition 1.
 
 Save the timestamped vectors, failures, lifecycle and cleanup output. On every exit restore the broker first and verify quorum, all three listeners and the original data directories. After a stop signal, cleanup requires three consecutive seconds of healthy observations within its 30-second check. Check the driver's confirmation of all three brokers, a live controller and the current partition leaders. If the probe topic disappeared, the driver reports the lost log as a failure and still waits for the brokers and controller once both metadata reads confirm absence.
 

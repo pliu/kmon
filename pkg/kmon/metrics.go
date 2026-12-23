@@ -13,10 +13,16 @@ type quantilePair struct {
 	partition string
 }
 
+type brokerOwner struct {
+	monitor *Monitor
+	broker  string
+}
+
 // Serialize ownership transfers and retirement across monitors sharing labels.
 var (
 	gaugesMu        sync.Mutex
 	presenceOwner   *Monitor
+	brokerOwners    = make(map[string]brokerOwner)
 	quantileOwners  = make(map[quantilePair]*Monitor)
 	freshnessOwners = make(map[string]*Monitor)
 )
@@ -29,6 +35,30 @@ func (k *KMon) publishMonitor(ctx context.Context, m *Monitor) {
 	if !m.gaugesRetired && ctx.Err() == nil {
 		presenceOwner = m
 		monitorPresent.Set(1)
+	}
+}
+
+func (k *KMon) publishPlacement(m *Monitor, desired map[string]string) {
+	gaugesMu.Lock()
+	defer gaugesMu.Unlock()
+	if k.rootCtx.Err() != nil || k.currentMonitor() != m || m.gaugesRetired {
+		return
+	}
+	// Remove obsolete pairs first so a scrape cannot see two brokers for a partition.
+	for partition, old := range brokerOwners {
+		if desired[partition] != old.broker {
+			partitionBrokerInfo.DeleteLabelValues(partition, old.broker)
+			delete(brokerOwners, partition)
+		}
+	}
+	for partition, broker := range desired {
+		old, exists := brokerOwners[partition]
+		if !exists {
+			partitionBrokerInfo.WithLabelValues(partition, broker).Set(1)
+		}
+		if old.monitor != m {
+			brokerOwners[partition] = brokerOwner{m, broker}
+		}
 	}
 }
 
@@ -87,6 +117,12 @@ func (m *Monitor) retireGauges() {
 		presenceOwner = nil
 		monitorPresent.Set(0)
 	}
+	for partition, owner := range brokerOwners {
+		if owner.monitor == m {
+			partitionBrokerInfo.DeleteLabelValues(partition, owner.broker)
+			delete(brokerOwners, partition)
+		}
+	}
 	for pair := range quantileOwners {
 		m.deleteQuantilesLocked(pair)
 	}
@@ -100,6 +136,13 @@ func (m *Monitor) retireGauges() {
 }
 
 var (
+	partitionBrokerInfo = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "kmon_partition_broker_info",
+			Help: "1 for the last confirmed sole replica of an ordinary monitor partition",
+		},
+		[]string{"partition", "broker_id"},
+	)
 	monitorPresent = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "kmon_monitor_present",
 		Help: "1 while a managed monitor is installed, including warmup and stalls",

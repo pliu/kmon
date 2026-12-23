@@ -3,6 +3,7 @@ package kmon
 import (
 	"context"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,7 @@ func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, erro
 func (k *KMon) Start() {
 	k.topicManager.changeDetectedCallback = k.changeDetectedCallback
 	k.topicManager.doneReconcilingCallback = k.doneReconcilingCallback
+	k.topicManager.placementConfirmed = k.placementConfirmed
 	k.topicManager.activeIncident = k.activeIncident
 
 	k.topicManager.Start(k.rootCtx)
@@ -59,6 +61,21 @@ func (k *KMon) Start() {
 
 func (k *KMon) currentMonitor() *Monitor {
 	return k.monitor.Load()
+}
+
+func (k *KMon) placementConfirmed(topic topicSnapshot) {
+	m := k.currentMonitor()
+	if m == nil || m.isMirror || m.partitions != topic.partitions || len(topic.layout) != m.partitions {
+		return
+	}
+	// A sole replica identifies the target even when it has no leader.
+	desired := make(map[string]string, m.partitions)
+	for i, p := range topic.layout {
+		if len(p.replicas) == 1 {
+			desired[m.partitionLabel(i)] = strconv.Itoa(int(p.replicas[0]))
+		}
+	}
+	k.publishPlacement(m, desired)
 }
 
 // Ready reports whether any partition of the current monitor has recent eligible consumption.

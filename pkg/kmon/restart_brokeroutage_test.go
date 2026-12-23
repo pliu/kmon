@@ -243,6 +243,11 @@ func (a *liveRestart) progress(t *testing.T, layout restartLayout, start time.Ti
 		n := len(g.samples)
 		firstFailure := g.firstFailure
 		done, err := g.add(s)
+		if done {
+			requireBrokerMapping(t, layout.replicas[:]...)
+			t.Logf("%s confirmed broker mappings=%v", label, layout.replicas)
+			require.Less(t, time.Since(start), budget)
+		}
 		if down && done {
 			present := gatherProcessMetrics(t).present
 			fresh := a.k.Ready()
