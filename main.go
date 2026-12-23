@@ -22,7 +22,7 @@ import (
 var (
 	debug       = flag.Bool("debug", false, "Enable debug logging")
 	metricsPort = flag.Int("metrics.port", 2112, "Port for the Prometheus metrics server")
-	configPath  = flag.String("config.path", "config.yaml", "Path to the configuration file")
+	configPath  = flag.String("config.path", "config.yaml", "Path to a JSON configuration file (one object, regardless of extension)")
 )
 
 func main() {

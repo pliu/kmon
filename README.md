@@ -2,6 +2,40 @@
 
 A Kafka monitoring tool written in Go to provide insights into Kafka cluster performance and behavior. See the [architecture overview](docs/architecture/kmon/overview.md) for how kmon manages topics, sends probes and exports measurements.
 
+## Configuration
+
+kmon reads **one JSON object** regardless of the file extension. Without `-config.path` it reads `config.yaml` in the working directory. This legacy filename still requires JSON. YAML syntax, additional objects and trailing text cause startup to fail.
+
+For the repository's dedicated local cluster, reserve `kmon-probe` exclusively for this instance and save the following as `probe.json`. **kmon can delete and recreate an incompatible producer topic.** See [topic ownership and recovery](#topic-ownership-and-recovery) before choosing a name.
+
+```json
+{
+  "producerKafkaConfig": { "seedBrokers": ["localhost:10000"] },
+  "producerMonitoringTopic": "kmon-probe",
+  "sampleFrequencyMs": 100
+}
+```
+
+```sh
+./build/kmon -config.path probe.json
+```
+
+[test_config.json](test_config.json) shows the minimal configuration. Each Kafka object accepts only `seedBrokers`, a nonempty array of strings containing hostnames or IP addresses with optional ports.
+
+| Field | Purpose and default |
+| --- | --- |
+| `producerKafkaConfig` | Required. Lists seed brokers for the source cluster. |
+| `producerMonitoringTopic` | Required. Names the dedicated source topic. |
+| `consumerKafkaConfig` | Enables mirror mode and lists destination seed brokers. Omit to consume from the source topic. |
+| `consumerMonitoringTopic` | Required in mirror mode. Ignored in ordinary mode. |
+| `sampleFrequencyMs` | Time between probe batches, default 100 milliseconds. |
+| `statsWindowSeconds` | Latency statistics window, default 60 seconds. |
+| `topicReconciliationFrequencyMin` | Time between scheduled topic checks, default 60 minutes. |
+
+Use positive integers for timing settings. Zero or omission selects the default.
+
+**Before upgrading**, check the top level and both Kafka objects for previously ignored keys. Unknown settings now abort startup before kmon contacts Kafka. Correct misspellings such as `sampleFrequencyMillis` to `sampleFrequencyMs`. The `tls` and `sasl` settings are unsupported.
+
 ## Metrics listener and shutdown
 
 After reading and decoding the configuration, kmon binds the TCP port selected by `-metrics.port` (default `2112`) before creating any Kafka client. If the port is busy or invalid, kmon logs the attempted address and cause and exits nonzero without contacting Kafka or trying another port. Set `-metrics.port 0` to let the OS choose a port. The startup log shows the bound address.
@@ -145,6 +179,7 @@ go test -race -count=5 -run '^TestServeLifecycle$' .
 go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadiness|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
 
 # Configuration validation and client construction
+go test -count=1 -run '^TestJSONConfig$' ./pkg/config
 go test -count=1 -run '^(TestProducerTopic|TestMissingProducerConfig|TestProducerSeeds|TestMirrorConfig|TestTickerIntervals|TestServiceConfigSnapshot|TestProbeClients)$' ./pkg/kmon
 go test -race -count=1 -run '^(TestProducerTopic|TestServiceConfigSnapshot)$' ./pkg/kmon
 

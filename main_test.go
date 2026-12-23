@@ -69,13 +69,20 @@ func processConfig(seed string, mirror bool) config.KMonConfig {
 	return cfg
 }
 
-func launch(t *testing.T, binary string, cfg config.KMonConfig, port int, timeout time.Duration, args ...string) *childProcess {
+func launch(t *testing.T, binary, path string, data []byte, port int, timeout time.Duration, args ...string) *childProcess {
 	t.Helper()
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "test.json"), []byte(cfg.String()), 0600))
+	if path == "" {
+		path = "config.yaml"
+	} else {
+		args = append(args, "-config.path", path)
+	}
+	if data != nil {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, path), data, 0600))
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	args = append([]string{"-config.path", "test.json", "-metrics.port", strconv.Itoa(port)}, args...)
+	args = append(args, "-metrics.port", strconv.Itoa(port))
 	cmd := exec.CommandContext(ctx, binary, args...)
 	child := &childProcess{cmd: cmd, done: make(chan struct{})}
 	cmd.Dir = dir
@@ -259,7 +266,6 @@ func TestProcess(t *testing.T) {
 		require.ErrorAs(t, child.wait(t, 3*time.Second), &exit)
 		require.Equal(t, 1, exit.ExitCode())
 		logs := child.log.String()
-		require.Contains(t, logs, "test.json")
 		require.NotContains(t, logs, seed.Addr().String())
 		for _, msg := range []string{"Starting Prometheus", "kmon started", "reconcile topic", "Starting monitor instance"} {
 			require.NotContains(t, logs, msg)
@@ -272,8 +278,9 @@ func TestProcess(t *testing.T) {
 		seed := listenTCP(t, "127.0.0.1:0")
 		cfg := processConfig(seed.Addr().String(), false)
 		cfg.ProducerMonitoringTopic = topic
-		child := launch(t, binary, cfg, port, 15*time.Second)
+		child := launch(t, binary, "test.json", []byte(cfg.String()), port, 15*time.Second)
 		logs := checkFailure(t, child, seed)
+		require.Contains(t, logs, "test.json")
 		require.Contains(t, logs, fmt.Sprintf(":%d", port))
 		require.Contains(t, logs, cause)
 		require.NotContains(t, logs, "producerMonitoringTopic")
@@ -286,6 +293,62 @@ func TestProcess(t *testing.T) {
 	})
 	t.Run("invalid port", func(t *testing.T) {
 		checkBindFailure(t, 70000, "invalid port", "process-test")
+	})
+
+	t.Run("help", func(t *testing.T) {
+		child := launch(t, binary, "", nil, 0, 15*time.Second, "-help")
+		require.NoError(t, child.wait(t, 3*time.Second))
+		logs := child.log.String()
+		require.Contains(t, logs, "-config.path")
+		require.Contains(t, logs, `Path to a JSON configuration file (one object, regardless of extension) (default "config.yaml")`)
+	})
+
+	t.Run("read and decode before bind", func(t *testing.T) {
+		held := listenTCP(t, ":0")
+		const source = `"producerKafkaConfig":{"seedBrokers":["SEED"]},"producerMonitoringTopic":"private-source"`
+		for _, debug := range []bool{false, true} {
+			// Exercise a free port and a collision. A parse error must win in both cases.
+			port := 0
+			if debug {
+				port = held.Addr().(*net.TCPAddr).Port
+			}
+			flag := fmt.Sprintf("-debug=%t", debug)
+			t.Run("missing file/"+flag, func(t *testing.T) {
+				seed := listenTCP(t, "127.0.0.1:0")
+				child := launch(t, binary, "missing.json", nil, port, 15*time.Second, flag)
+				logs := checkFailure(t, child, seed)
+				require.Contains(t, logs, "failed to read config file")
+				require.Contains(t, logs, "missing.json")
+				require.NotContains(t, logs, "failed to parse")
+			})
+			for _, tc := range []struct {
+				name, input, detail string
+			}{
+				{"YAML", "producerMonitoringTopic: private-source", "invalid syntax"},
+				{"malformed", `{` + source + `,}`, "invalid syntax"},
+				{"typo", `{` + source + `,"sampleFrequencyMillis":"private-value"}`, "sampleFrequencyMillis"},
+				{"TLS", `{` + source + `,"tls":"private-value"}`, "tls"},
+				{"SASL", `{` + source + `,"sasl":"private-value"}`, "sasl"},
+				{"producer key", `{"producerKafkaConfig":{"seedBrokers":["SEED"],"sasl":"private-value"},"producerMonitoringTopic":"private-source"}`, "sasl"},
+				{"consumer key", `{` + source + `,"consumerKafkaConfig":{"seedBrokers":["SEED"],"extra":"private-value"},"consumerMonitoringTopic":"private-destination"}`, "extra"},
+				{"trailing", `{` + source + `} null`, "trailing input"},
+				{"null", "null", "one JSON configuration object"},
+				{"wrong type", `{` + source + `,"statsWindowSeconds":"private-value"}`, "statsWindowSeconds"},
+				{"overflow", `{` + source + `,"sampleFrequencyMs":987654321098765432109876}`, "sampleFrequencyMs"},
+			} {
+				t.Run(tc.name+"/"+flag, func(t *testing.T) {
+					seed := listenTCP(t, "127.0.0.1:0")
+					data := strings.ReplaceAll(tc.input, "SEED", seed.Addr().String())
+					child := launch(t, binary, "test.json", []byte(data), port, 15*time.Second, flag)
+					logs := checkFailure(t, child, seed)
+					require.Contains(t, logs, "one JSON configuration object is required")
+					require.Contains(t, logs, tc.detail)
+					require.NotContains(t, logs, "private-")
+					require.NotContains(t, logs, "987654321098765432109876")
+					require.NotContains(t, logs, "failed to bind")
+				})
+			}
+		}
 	})
 
 	for _, tc := range []struct {
@@ -329,8 +392,9 @@ func TestProcess(t *testing.T) {
 				l := listenTCP(t, ":0")
 				port := l.Addr().(*net.TCPAddr).Port
 				require.NoError(t, l.Close())
-				child := launch(t, binary, cfg, port, 15*time.Second, fmt.Sprintf("-debug=%t", debug))
+				child := launch(t, binary, "test.json", []byte(cfg.String()), port, 15*time.Second, fmt.Sprintf("-debug=%t", debug))
 				logs := checkFailure(t, child, seed)
+				require.Contains(t, logs, "test.json")
 				require.Contains(t, logs, tc.field)
 				require.NotContains(t, logs, tc.secret)
 				require.NotContains(t, logs, "process-test")
@@ -342,16 +406,17 @@ func TestProcess(t *testing.T) {
 	for _, tc := range []struct {
 		sig           os.Signal
 		mirror, debug bool
+		path          string
 	}{
-		{syscall.SIGTERM, false, false},
-		{os.Interrupt, false, true},
-		{syscall.SIGTERM, true, true},
-		{os.Interrupt, true, false},
+		{syscall.SIGTERM, false, false, ""},
+		{os.Interrupt, false, true, "probe.json"},
+		{syscall.SIGTERM, true, true, ""},
+		{os.Interrupt, true, false, "probe.conf"},
 	} {
 		t.Run(fmt.Sprintf("%s/mirror=%t", tc.sig, tc.mirror), func(t *testing.T) {
 			seed := listenTCP(t, "127.0.0.1:0")
 			cfg := processConfig(seed.Addr().String(), tc.mirror)
-			child := launch(t, binary, cfg, 0, 15*time.Second, fmt.Sprintf("-debug=%t", tc.debug))
+			child := launch(t, binary, tc.path, []byte(cfg.String()), 0, 15*time.Second, fmt.Sprintf("-debug=%t", tc.debug))
 			// Read the beginning of a real Kafka request and leave it unanswered.
 			require.NoError(t, seed.SetDeadline(time.Now().Add(4*time.Second)))
 			conn, err := seed.Accept()
@@ -367,7 +432,12 @@ func TestProcess(t *testing.T) {
 			}
 			child.stop(t, tc.sig, port)
 			logs := child.log.String()
-			require.Contains(t, logs, "test.json")
+			path := tc.path
+			if path == "" {
+				path = "config.yaml"
+			}
+			require.Contains(t, logs, path)
+			require.NotContains(t, logs, "seedBrokers")
 			require.NotContains(t, logs, seed.Addr().String())
 			require.NotContains(t, logs, cfg.ProducerMonitoringTopic)
 			require.NotContains(t, logs, "private-destination")
@@ -380,7 +450,8 @@ func TestProcess(t *testing.T) {
 
 		const retryBudget = time.Minute + 5*time.Second + 3*time.Second
 		deadline := time.Now().Add(retryBudget)
-		child := launch(t, binary, processConfig(addr, false), 0, retryBudget+10*time.Second)
+		cfg := processConfig(addr, false)
+		child := launch(t, binary, "test.json", []byte(cfg.String()), 0, retryBudget+10*time.Second)
 		port := child.metricsPort(t)
 		require.Eventually(t, func() bool {
 			return strings.Contains(child.log.String(), "failed to reconcile topic - retrying")
