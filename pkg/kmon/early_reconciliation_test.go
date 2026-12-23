@@ -284,7 +284,7 @@ func testIncidentRetries(t *testing.T) {
 	require.NoError(t, s.unexpectedRead)
 	require.Empty(t, s.reads)
 	require.Empty(t, timers)
-	require.Equal(t, 8, s.discoveries) // Startup, three scheduled checks and adoption.
+	require.Equal(t, 9, s.discoveries) // Startup, three scheduled checks and adoption.
 	require.Equal(t, []string{"withdraw", "create", "install 2", "withdraw", "install 2"}, s.events)
 }
 

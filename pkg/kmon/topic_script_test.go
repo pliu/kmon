@@ -3,6 +3,8 @@ package kmon
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,6 +30,22 @@ func visibleTopic(id kadm.TopicID, count int) kadm.TopicDetail {
 	return td
 }
 
+func cloneTopics(topics kadm.TopicDetails) kadm.TopicDetails {
+	cloned := maps.Clone(topics)
+	for name, td := range cloned {
+		td.AuthorizedOperations = slices.Clone(td.AuthorizedOperations)
+		td.Partitions = maps.Clone(td.Partitions)
+		for i, p := range td.Partitions {
+			p.Replicas = slices.Clone(p.Replicas)
+			p.OfflineReplicas = slices.Clone(p.OfflineReplicas)
+			p.ISR = slices.Clone(p.ISR)
+			td.Partitions[i] = p
+		}
+		cloned[name] = td
+	}
+	return cloned
+}
+
 func namedRead(td kadm.TopicDetail) metadataRead {
 	return metadataRead{topics: kadm.TopicDetails{identityTopic: td}}
 }
@@ -39,7 +57,7 @@ func metadataManager(t *testing.T, read metadataRead) *topicScript {
 	s.read = func(ctx context.Context, names ...string) (kadm.TopicDetails, error) {
 		require.NoError(t, ctx.Err())
 		require.Equal(t, []string{identityTopic}, names)
-		return read.topics, read.err
+		return cloneTopics(read.topics), read.err
 	}
 	s.tm.changeDetectedCallback = func() { require.FailNow(t, "unexpected withdrawal") }
 	s.tm.doneReconcilingCallback = func(int) { require.FailNow(t, "unexpected installation") }
@@ -115,7 +133,7 @@ func (s *topicScript) DeleteTopic(_ context.Context, name string) (kadm.DeleteTo
 
 // Number discoveries from one in the upcoming pass, independently of named reads.
 func (s *topicScript) listAt(discovery int, topics kadm.TopicDetails) {
-	s.listings[s.discoveries+discovery] = topics
+	s.listings[s.discoveries+discovery] = cloneTopics(topics)
 }
 
 func (s *topicScript) ListTopics(ctx context.Context, names ...string) (kadm.TopicDetails, error) {
@@ -133,7 +151,7 @@ func (s *topicScript) ListTopics(ctx context.Context, names ...string) (kadm.Top
 
 func (s *topicScript) see(read metadataRead, n int) {
 	for range n {
-		s.reads = append(s.reads, read)
+		s.reads = append(s.reads, metadataRead{topics: cloneTopics(read.topics), err: read.err})
 	}
 }
 
@@ -142,7 +160,7 @@ func (s *topicScript) defaultTopics(_ context.Context, names ...string) (kadm.To
 		if s.last[identityTopic].Err != nil {
 			return kadm.TopicDetails{}, nil
 		}
-		return s.last, nil
+		return cloneTopics(s.last), nil
 	}
 	if len(names) != 1 || names[0] != identityTopic || len(s.reads) == 0 {
 		s.unexpectedRead = fmt.Errorf("unexpected named read %v", names)
@@ -151,7 +169,7 @@ func (s *topicScript) defaultTopics(_ context.Context, names ...string) (kadm.To
 	read := s.reads[0]
 	s.reads = s.reads[1:]
 	s.last = read.topics
-	return read.topics, read.err
+	return cloneTopics(read.topics), read.err
 }
 
 func (s *topicScript) Request(_ context.Context, req kmsg.Request) (kmsg.Response, error) {
@@ -214,12 +232,13 @@ func (s *topicScript) confirm(t *testing.T, ctx context.Context, reads ...metada
 		require.Equal(t, len(reads)-len(s.reads), len(s.delays), "one delay between each pair of reads")
 		return read(ctx, names...)
 	}
-	initial, err := s.tm.nextTopicObservation(ctx, false)
+	pass := s.tm.newPass()
+	initial, err := pass.nextTopicObservation(ctx, false)
 	require.NoError(t, err)
-	next, err := s.tm.confirmTopicState(ctx, initial)
+	next, err := pass.confirmTopicState(ctx, initial, nil)
 	s.checkReads(t)
 	require.Len(t, s.delays, len(reads)-1)
-	return next, err
+	return next.topicObservation, err
 }
 
 func (s *topicScript) start(t *testing.T, ticks <-chan time.Time) func() {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -48,9 +49,9 @@ func TestTopicIdentity(t *testing.T) {
 			{present: true, partitions: 2},
 			{},
 		} {
-			got, err := tm.observeTopic(ctx)
+			got, err := tm.newPass().observeTopic(ctx)
 			require.NoError(t, err)
-			require.Equal(t, want, got)
+			require.Equal(t, want, got.topicObservation)
 		}
 		for _, want := range []int{3, 0} {
 			count, err := tm.getTopicNumPartitions(ctx)
@@ -67,6 +68,10 @@ func TestTopicIdentity(t *testing.T) {
 		negative.Partitions[-1] = kadm.PartitionDetail{Topic: identityTopic, Partition: -1, Replicas: []int32{0}}
 		contradiction := visibleTopic(kadm.TopicID{}, 1)
 		contradiction.Err = kerr.UnknownTopicOrPartition
+		allLost := visibleTopic(idA, 1)
+		lost := allLost.Partitions[0]
+		lost.Err = fmt.Errorf("stale: %w", kerr.LeaderNotAvailable)
+		allLost.Partitions[0] = lost
 		offlineLegacy := leaderLost.topics[identityTopic]
 		offlineLegacy.ID = kadm.TopicID{}
 		for _, tc := range []struct {
@@ -90,6 +95,13 @@ func TestTopicIdentity(t *testing.T) {
 			{"wrong partition name", partition(func(p *kadm.PartitionDetail) { p.Topic = "other" }), nil},
 			{"wrong partition key", partition(func(p *kadm.PartitionDetail) { p.Partition = 0 }), nil},
 			{"partition error", partitionErr, kerr.UnknownTopicOrPartition},
+			{"all leaders lost", namedRead(allLost), kerr.LeaderNotAvailable},
+			{"invalid leader sentinel", partition(func(p *kadm.PartitionDetail) { p.Leader = -2 }), nil},
+			{"invalid stale leader", partition(func(p *kadm.PartitionDetail) { p.Leader, p.Err = 0, kerr.LeaderNotAvailable }), nil},
+			{"offline leader", partition(func(p *kadm.PartitionDetail) { p.OfflineReplicas = []int32{1} }), nil},
+			{"negative offline ID", partition(func(p *kadm.PartitionDetail) { p.OfflineReplicas = []int32{-1} }), nil},
+			{"unassigned offline ID", partition(func(p *kadm.PartitionDetail) { p.OfflineReplicas = []int32{0} }), nil},
+			{"duplicate offline ID", partition(func(p *kadm.PartitionDetail) { p.Leader = -1; p.OfflineReplicas = []int32{1, 1} }), nil},
 			{"leader lost without ID", namedRead(offlineLegacy), kerr.LeaderNotAvailable},
 			{"leader and replicas lost", partition(func(p *kadm.PartitionDetail) { p.Leader, p.Replicas = -1, nil }), nil},
 			{"leader outside replicas", partition(func(p *kadm.PartitionDetail) { p.Leader = 2 }), nil},
@@ -109,19 +121,74 @@ func TestTopicIdentity(t *testing.T) {
 				require.Nil(t, tm.pending)
 				require.True(t, tm.reconcileMu.TryLock())
 				tm.reconcileMu.Unlock()
+
+				// Only the named request has the exact-one-entry contract.
+				if _, ok := tc.read.topics[identityTopic]; !ok || len(tc.read.topics) != 1 || tc.read.err != nil {
+					return
+				}
+				s := newTopicScript()
+				s.see(a, 1)
+				s.listAt(1, tc.read.topics)
+				err = s.pass(t, ctx)
+				require.ErrorContains(t, err, identityTopic)
+				if tc.cause != nil {
+					require.ErrorIs(t, err, tc.cause)
+				}
+				require.Empty(t, s.events)
+				require.Empty(t, s.requests)
+				require.Nil(t, s.tm.pending)
 			})
 		}
 	})
 
-	t.Run("leader lost on installed monitor", func(t *testing.T) {
-		tm := metadataManager(t, leaderLost).tm
-		applied := topicObservation{present: true, id: idA, partitions: 2}
-		tm.applied = applied
-		require.ErrorIs(t, tm.maybeReconcileTopic(ctx), kerr.LeaderNotAvailable)
-		require.Equal(t, applied, tm.applied)
-		require.Nil(t, tm.pending)
+	t.Run("snapshot owns physical assignments", func(t *testing.T) {
+		s := newTopicScript()
+		td := visibleTopic(idA, 3)
+		p := td.Partitions[1]
+		p.Replicas, p.OfflineReplicas = []int32{1, 0}, []int32{1}
+		p.Err = fmt.Errorf("stale: %w", kerr.LeaderNotAvailable)
+		td.Partitions[1] = p
+		s.read = func(context.Context, ...string) (kadm.TopicDetails, error) {
+			return namedRead(td).topics, nil
+		}
+		n, err := s.tm.getTopicNumPartitions(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.Empty(t, s.tm.ids.candidates)
+		require.True(t, s.tm.ids.supported.Load())
+		got, err := s.tm.newPass().observeTopic(ctx)
+		require.NoError(t, err)
+		require.Contains(t, s.tm.ids.candidates, idA)
+		require.Equal(t, []int32{1, 0}, p.Replicas)
+		p.Replicas[0] = 99
+		require.Equal(t, []partitionSnapshot{
+			{replicas: []int32{0}, leader: 0, available: true},
+			{replicas: []int32{0, 1}, leader: 1, available: false},
+			{replicas: []int32{2}, leader: 2, available: true},
+		}, got.layout)
 	})
 
+	t.Run("no common live leader", func(t *testing.T) {
+		for _, stale := range []bool{false, true} {
+			s := newTopicScript()
+			s.see(leaderLost, 1)
+			listed := visibleTopic(idA, 2)
+			if stale {
+				s.brokers = s.brokers[1:]
+			} else {
+				p := listed.Partitions[0]
+				p.Err = kerr.LeaderNotAvailable
+				listed.Partitions[0] = p
+			}
+			s.listAt(1, namedRead(listed).topics)
+			require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
+			require.Empty(t, s.events)
+			require.Empty(t, s.requests)
+			require.Nil(t, s.tm.pending)
+		}
+	})
+
+	t.Run("leader lost on installed monitor", testInstalledLayout)
 	t.Run("confirmation", func(t *testing.T) {
 		refused := metadataRead{err: &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}}
 		timeout := metadataRead{err: &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}}
@@ -137,7 +204,7 @@ func TestTopicIdentity(t *testing.T) {
 			{"count change", topicObservation{present: true, id: idB, partitions: 3}, []metadataRead{b, b, b, b, larger}},
 			{"absence interrupts visibility", topicObservation{}, []metadataRead{a, a, absent}},
 			{"visibility interrupts absence", visibleB, []metadataRead{absent, absent, b}},
-			{"retryable failures", visibleA, []metadataRead{leaderLost, a, partitionErr, a, a, leaderLost, a, a}},
+			{"retryable failures", visibleA, []metadataRead{partitionErr, a, partitionErr, a, a, partitionErr, a, a}},
 			{"refused dial", visibleA, []metadataRead{a, refused, a, a, a, a}},
 			{"dial timeout", visibleA, []metadataRead{a, timeout, a, a, a, a}},
 			{"request canceled with live parent", topicObservation{}, []metadataRead{absent, {err: context.Canceled}, absent, absent, absent, absent}},
@@ -198,7 +265,7 @@ func testTopicBrokerDiscovery(t *testing.T) {
 	all := kadm.TopicDetails{identityTopic: managed, "other": other}
 	manager := func(t *testing.T, brokers kadm.BrokerDetails, brokerErr error, topics kadm.TopicDetails, topicErr error) *TopicManager {
 		t.Helper()
-		s := metadataManager(t, namedRead(managed))
+		s := metadataManager(t, metadataRead{topics: cloneTopics(namedRead(managed).topics)})
 		tm := s.tm
 		tm.previousBrokerSet = set.NewSet[int32]()
 		for _, id := range []int32{0, 1, 2} {
@@ -218,10 +285,13 @@ func testTopicBrokerDiscovery(t *testing.T) {
 	}
 
 	t.Run("unavailable replica retained across leadership and order changes", func(t *testing.T) {
-		tm := manager(t, live, nil, all, nil)
+		listed := cloneTopics(all)
+		brokers := slices.Clone(live)
+		tm := manager(t, brokers, nil, listed, nil)
 		require.NoError(t, tm.maybeReconcileTopic(ctx))
-		live[0], live[1] = live[1], live[0]
-		managed.Partitions[2] = kadm.PartitionDetail{Topic: identityTopic, Partition: 2, Leader: 0, Replicas: []int32{0, 1}}
+		brokers[0], brokers[1] = brokers[1], brokers[0]
+		// The independent named reply still reports leader 1 and order [1,0].
+		listed[identityTopic].Partitions[2] = kadm.PartitionDetail{Topic: identityTopic, Partition: 2, Leader: 0, Replicas: []int32{0, 1}}
 		require.NoError(t, tm.maybeReconcileTopic(ctx))
 	})
 
@@ -247,13 +317,15 @@ func testTopicBrokerDiscovery(t *testing.T) {
 		tm := manager(t, live, nil, kadm.TopicDetails{}, nil)
 		previous := tm.previousBrokerSet
 		tm.previousBrokerSet = nil
-		initial := topicObservation{present: true, id: kadm.TopicID{1}, partitions: 1}
-		discovery, err := tm.getAllBrokers(ctx, initial)
+		tm.applied, tm.appliedBrokers = topicObservation{}, nil
+		initial, err := validateTopic(identityTopic, visibleTopic(kadm.TopicID{1}, 1))
+		require.NoError(t, err)
+		discovery, err := tm.newPass().getAllBrokers(ctx, initial)
 		require.NoError(t, err)
 		require.ElementsMatch(t, []int32{0, 1}, discovery.ids.Items())
 
 		tm.previousBrokerSet = previous
-		_, err = tm.getAllBrokers(ctx, initial)
+		_, err = tm.newPass().getAllBrokers(ctx, initial)
 		require.Error(t, err)
 	})
 
@@ -307,7 +379,8 @@ func testTopicMetadataCancellation(t *testing.T) {
 		s := newTopicScript()
 		tm := s.tm
 		s.see(namedRead(visibleTopic(kadm.TopicID{1}, 1)), 1)
-		initial, err := tm.nextTopicObservation(ctx, false)
+		pass := tm.newPass()
+		initial, err := pass.nextTopicObservation(ctx, false)
 		require.NoError(t, err)
 		tm.metadataDelay = func(ctx context.Context, d time.Duration) error {
 			entered <- d
@@ -315,7 +388,7 @@ func testTopicMetadataCancellation(t *testing.T) {
 		}
 		go func() {
 			defer close(done)
-			_, err := tm.confirmTopicState(ctx, initial)
+			_, err := pass.confirmTopicState(ctx, initial, nil)
 			result <- err
 		}()
 		require.Equal(t, 200*time.Millisecond, await(t, entered))
@@ -329,7 +402,64 @@ func testTopicMetadataCancellation(t *testing.T) {
 		ctx, cancel := context.WithDeadline(context.Background(), time.Time{})
 		defer cancel()
 		tm := &TopicManager{}
-		_, err := tm.nextTopicObservation(ctx, false)
+		_, err := tm.newPass().nextTopicObservation(ctx, false)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
+}
+
+func testInstalledLayout(t *testing.T) {
+	ctx := context.Background()
+	id := kadm.TopicID{1}
+	healthy := visibleTopic(id, 3)
+	for _, tc := range []struct {
+		name   string
+		leader int32
+		err    error
+	}{
+		{"sentinel", -1, nil},
+		{"wrapped", -1, fmt.Errorf("broker: %w", kerr.LeaderNotAvailable)},
+		{"stale assigned leader", 1, kerr.LeaderNotAvailable},
+	} {
+		for _, path := range []string{"named", "listed", "both"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				s := newTopicScript()
+				tm := s.tm
+				s.brokers = kadm.BrokerDetails{{NodeID: 0}, {NodeID: 2}}
+				applied := topicObservation{present: true, id: id, partitions: 3}
+				tm.applied = applied
+				tm.appliedBrokers = set.NewSet[int32]()
+				for i := range int32(3) {
+					tm.appliedBrokers.Add(i)
+				}
+				lost := visibleTopic(id, 3)
+				p := lost.Partitions[1]
+				p.Leader, p.Err = tc.leader, tc.err
+				lost.Partitions[1] = p
+				named, listed := lost, lost
+				if path == "named" {
+					listed = healthy
+				}
+				if path == "listed" {
+					named = healthy
+				}
+				for range 2 {
+					s.see(namedRead(named), 1)
+					s.listAt(1, namedRead(listed).topics)
+					require.NoError(t, s.pass(t, ctx))
+				}
+				s.see(namedRead(lost), 1)
+				require.NoError(t, tm.reconcileTopic(ctx, true))
+				s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 1})
+				s.see(namedRead(healthy), 1)
+				require.NoError(t, s.pass(t, ctx))
+				require.Equal(t, 3, s.discoveries)
+				require.Empty(t, s.delays)
+				require.Equal(t, applied, tm.applied)
+				require.ElementsMatch(t, []int32{0, 1, 2}, tm.appliedBrokers.Items())
+				require.Nil(t, tm.pending)
+				require.Empty(t, s.events)
+				require.Empty(t, s.requests)
+			})
+		}
+	}
 }

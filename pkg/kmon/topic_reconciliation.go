@@ -10,14 +10,82 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 )
 
+// A new pass starts under reconcileMu. A change of candidate invalidates
+// discovery, but cannot erase evidence that a correction would be unsafe.
+type topicPass struct {
+	*TopicManager
+	degraded     bool
+	targetSize   int // established before confirmation or by a healthy correction
+	largest      int // also includes unconfirmed sightings for the outage veto
+	deleted      topicObservation
+	seenReplicas map[int32]struct{}
+}
+
+func (tm *TopicManager) newPass() *topicPass {
+	size := tm.applied.partitions
+	for _, brokers := range []*set.Set[int32]{tm.appliedBrokers, tm.previousBrokerSet} {
+		if brokers != nil {
+			size = max(size, brokers.Len())
+		}
+	}
+	if tm.pending != nil {
+		size = max(size, tm.pending.brokers.Len())
+	}
+	return &topicPass{
+		TopicManager: tm,
+		targetSize:   size,
+		largest:      size,
+		seenReplicas: make(map[int32]struct{}),
+	}
+}
+
+// Lagging brokers can report a retired ID or the unchanged layout after a
+// legacy name delete. Neither determines the size of the replacement.
+func (pass *topicPass) superseded(id kadm.TopicID, partitions int) bool {
+	return pass.ids.isRetired(id) ||
+		(pass.deleted.present && pass.deleted.id == id && pass.deleted.partitions == partitions)
+}
+
+// Even failed or superseded observations can veto a correction. Their
+// replica IDs are never used to size a different candidate's assignment.
+func (pass *topicPass) recordNamed(td kadm.TopicDetail) {
+	if !pass.superseded(td.ID, len(td.Partitions)) {
+		pass.largest = max(pass.largest, len(td.Partitions))
+	}
+	for _, p := range td.Partitions {
+		if p.Leader == -1 || errors.Is(p.Err, kerr.LeaderNotAvailable) || len(p.OfflineReplicas) > 0 {
+			pass.degraded = true
+		}
+		for _, id := range p.Replicas {
+			if id >= 0 {
+				pass.seenReplicas[id] = struct{}{}
+			}
+		}
+	}
+}
+
+func (pass *topicPass) recordDiscovery(d *brokerDiscovery, observed topicSnapshot) {
+	pass.largest = max(pass.largest, observed.partitions, d.ids.Len())
+	if !pass.superseded(d.listed.id, d.listed.partitions) {
+		pass.largest = max(pass.largest, d.listed.partitions)
+	}
+	pass.degraded = pass.degraded || d.offline
+	for id := range pass.seenReplicas {
+		if !d.live.Contains(id) {
+			pass.degraded = true
+			break
+		}
+	}
+}
+
 // Start each pass from fresh metadata, including after an ambiguous write.
 func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
-	obs, err := tm.observeTopic(ctx)
+	pass := tm.newPass()
+	obs, err := pass.observeTopic(ctx)
 	if err != nil {
 		return err
 	}
-	var brokers *brokerDiscovery
-	var deleted topicObservation
+	var writtenTarget *set.Set[int32]
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -29,23 +97,25 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 		// Ignore retired IDs, and the unchanged layout after a legacy
 		// name delete. A create starts a fresh confirmation even if every
 		// subsequent read reports absence.
-		if tm.ids.isRetired(obs.id) || (deleted.present && obs == deleted) {
-			obs, err = tm.nextTopicObservation(ctx, true)
+		if pass.superseded(obs.id, obs.partitions) {
+			obs, err = pass.nextTopicObservation(ctx, true)
 			if err != nil {
 				return fmt.Errorf("wait after write: %w", err)
 			}
 			continue
 		}
-		if brokers == nil {
-			if early && tm.pending == nil && obs.present && obs == tm.applied {
-				return nil
-			}
-			brokers, err = tm.getAllBrokers(ctx, obs)
-			if err != nil {
-				return err
-			}
+		if early && tm.pending == nil && obs.present && obs.topicObservation == tm.applied {
+			return nil
 		}
-		if tm.isCurrent(obs, brokers.ids) {
+		early = false
+		brokers, err := pass.getAllBrokers(ctx, obs)
+		if err != nil {
+			return err
+		}
+		if writtenTarget != nil && !brokers.ids.Equals(writtenTarget) {
+			return errors.New("broker set changed after write")
+		}
+		if tm.isCurrent(obs.topicObservation, brokers.ids) {
 			if brokers.presenceConflict {
 				// Keep the running monitor and use the normal failure retry.
 				return errors.New("conflicting named and listed topic presence")
@@ -59,7 +129,7 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 		// log. A size mismatch must still exist, even on the same ID.
 		membershipChanged := (tm.pending == nil || tm.pending.removing(obs.id)) && !brokers.ids.Equals(tm.appliedBrokers)
 		remove := obs.present && (obs.partitions != brokers.ids.Len() || membershipChanged)
-		next, confirmed, err := tm.confirmChange(ctx, obs, brokers, remove)
+		next, confirmed, err := pass.confirmChange(ctx, obs, brokers, remove)
 		if err != nil {
 			return fmt.Errorf("confirm change: %w", err)
 		}
@@ -71,6 +141,12 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Include even the last predecessor or legacy recheck in the veto.
+		// Confirmed absence can still be filled at the full target size.
+		if pass.degraded && (remove || brokers.ids.Len() < pass.largest ||
+			(tm.pending != nil && !brokers.ids.Equals(tm.pending.brokers))) {
+			return errors.New("cannot correct topic while a target broker is offline")
 		}
 		if tm.pending == nil {
 			tm.pending = &pendingRepair{}
@@ -95,19 +171,24 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 				}
 				return fmt.Errorf("delete ID %s: %w", obs.id, err)
 			}
-			deleted = obs
+			// The reduction was confirmed while healthy. The intended
+			// replacement is now full size even if a broker goes offline.
+			pass.deleted = obs.topicObservation
+			pass.targetSize = brokers.ids.Len()
+			pass.largest = pass.targetSize
 			tm.pending.removalID = nil
 		case !obs.present:
 			tm.pending.removalID = nil
 			if err := tm.createTopic(ctx, tm.pending.brokers); err != nil {
 				return err
 			}
-			deleted = topicObservation{}
+			pass.deleted = topicObservation{}
 		default:
-			tm.installTopic(obs, tm.pending.brokers)
+			tm.installTopic(next.topicObservation, tm.pending.brokers)
 			return ctx.Err()
 		}
-		obs, err = tm.nextTopicObservation(ctx, false)
+		writtenTarget = brokers.ids
+		obs, err = pass.nextTopicObservation(ctx, false)
 		if err != nil {
 			return fmt.Errorf("observe after write: %w", err)
 		}
@@ -130,9 +211,9 @@ func (tm *TopicManager) isCurrent(obs topicObservation, brokers *set.Set[int32])
 		obs.partitions == tm.applied.partitions && (obs.id == tm.applied.id || tm.applied.id == (kadm.TopicID{}))
 }
 
-func (tm *TopicManager) confirmChange(ctx context.Context, obs topicObservation, brokers *brokerDiscovery, remove bool) (topicObservation, bool, error) {
-	next, err := tm.confirmTopicState(ctx, obs)
-	if err != nil || next != obs {
+func (pass *topicPass) confirmChange(ctx context.Context, obs topicSnapshot, brokers *brokerDiscovery, remove bool) (topicSnapshot, bool, error) {
+	next, err := pass.confirmTopicState(ctx, obs, brokers)
+	if err != nil || !next.sameAssignment(obs) {
 		return next, false, err
 	}
 	// A new topic may have been missing from one of the initial reads.
@@ -142,39 +223,44 @@ func (tm *TopicManager) confirmChange(ctx context.Context, obs topicObservation,
 		checks++
 	}
 	for range checks {
-		current, err := tm.getAllBrokers(ctx, obs)
+		current, err := pass.getAllBrokers(ctx, next)
 		if err != nil {
-			return topicObservation{}, false, err
+			return topicSnapshot{}, false, err
 		}
 		if current.presenceConflict {
 			// The listing invalidates this sequence but cannot substitute
 			// for an exact named observation. Start the count over.
-			next, err := tm.nextTopicObservation(ctx, true)
+			next, err := pass.nextTopicObservation(ctx, true)
 			return next, false, err
 		}
-		if remove && (brokers.offline || current.offline) {
-			return topicObservation{}, false, errors.New("cannot delete while a target broker is offline")
-		}
 		if remove && current.incomplete {
-			return topicObservation{}, false, errors.New("cannot delete with incomplete broker discovery")
+			return topicSnapshot{}, false, errors.New("cannot delete with incomplete broker discovery")
 		}
 		if !current.ids.Equals(brokers.ids) {
-			return topicObservation{}, false, errors.New("broker set changed during confirmation")
+			return topicSnapshot{}, false, errors.New("broker set changed during confirmation")
 		}
+		brokers = current
 	}
-	// An entire confirmation can replay a short-lived predecessor.
-	// Recheck it after the final listing before withdrawing the monitor.
-	if tm.ids.candidates[obs.id].predatesInstall {
-		next, err := tm.nextTopicObservation(ctx, true)
-		return next, next == obs, err
+	switch {
+	case pass.ids.candidates[obs.id].predatesInstall:
+		// An entire confirmation can replay a short-lived predecessor.
+		next, err = pass.nextTopicObservation(ctx, true)
+	case remove && obs.id == (kadm.TopicID{}):
+		// Kafka cannot fence a legacy name deletion. Recheck the exact name.
+		next, err = pass.observeTopic(ctx)
+	default:
+		return next, true, nil
 	}
-	if remove && obs.id == (kadm.TopicID{}) {
-		// Kafka cannot fence a legacy name deletion. Recheck the exact
-		// name after broker discovery, before withdrawing.
-		next, err := tm.observeTopic(ctx)
-		return next, next == obs, err
+	if err != nil || !next.sameAssignment(obs) {
+		return next, false, err
 	}
-	return obs, true, nil
+	// A retry during the extra read may also have exposed an offline
+	// target. There is no subsequent listing to check it against.
+	pass.recordDiscovery(brokers, next)
+	if err := brokers.corroborate(pass.topicName, next); err != nil {
+		return topicSnapshot{}, false, err
+	}
+	return next, true, nil
 }
 
 func (tm *TopicManager) installTopic(obs topicObservation, brokers *set.Set[int32]) {

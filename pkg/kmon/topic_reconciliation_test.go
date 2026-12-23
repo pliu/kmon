@@ -62,9 +62,18 @@ func testScheduledReplacement(t *testing.T) {
 	for i, step := range []struct {
 		id        kadm.TopicID
 		sightings int
-	}{{a, 5}, {b, 5}, {b, 1}, {b, 1}} {
+		offline   bool
+	}{{a, 5, false}, {b, 5, false}, {b, 1, true}, {b, 1, true}, {b, 1, false}} {
 		if i > 0 {
-			s.see(namedRead(visibleTopic(step.id, 2)), step.sightings)
+			td := visibleTopic(step.id, 2)
+			s.brokers = kadm.BrokerDetails{{NodeID: 0}, {NodeID: 1}}
+			if step.offline {
+				s.brokers = s.brokers[:1]
+				p := td.Partitions[1]
+				p.Leader = -1
+				td.Partitions[1] = p
+			}
+			s.see(namedRead(td), step.sightings)
 			ticks <- time.Time{}
 		}
 		await(t, read)
@@ -95,7 +104,7 @@ func testScheduledReplacement(t *testing.T) {
 	}
 	require.Equal(t, []string{"withdraw", "create", "install 2", "withdraw", "install 2"}, s.events)
 	require.Len(t, s.delays, 12)
-	require.Equal(t, 7, s.discoveries)
+	require.Equal(t, 9, s.discoveries)
 }
 
 func testTopicRepairs(t *testing.T) {
@@ -118,6 +127,356 @@ func testTopicRepairs(t *testing.T) {
 		return s
 	}
 
+	t.Run("assignment change starts a fresh confirmation", func(t *testing.T) {
+		s := running(t, a)
+		moved := visibleTopic(idB, 2)
+		moved.Partitions[1] = kadm.PartitionDetail{Topic: identityTopic, Partition: 1, Leader: 0, Replicas: []int32{0, 1}}
+		before := s.discoveries
+		s.see(b, 3)
+		s.see(namedRead(moved), 5)
+		s.listAt(2, namedRead(moved).topics)
+		s.listAt(3, namedRead(moved).topics)
+		require.NoError(t, s.pass(t, ctx))
+		require.Equal(t, before+3, s.discoveries)
+		require.Len(t, s.delays, 7)
+		require.Equal(t, []string{"withdraw", "install 2"}, s.events)
+		require.Empty(t, s.requests)
+	})
+
+	t.Run("return to applied ID needs fresh corroboration", func(t *testing.T) {
+		s := running(t, a)
+		s.see(b, 2)
+		s.see(a, 1)
+		s.listAt(2, b.topics)
+		require.ErrorContains(t, s.pass(t, ctx), "conflicting")
+		require.Len(t, s.delays, 2)
+		require.Empty(t, s.events)
+		require.Empty(t, s.requests)
+		require.Nil(t, s.tm.pending)
+	})
+
+	t.Run("final placement contradicts named assignment", func(t *testing.T) {
+		s := running(t, a)
+		listed := visibleTopic(idB, 2)
+		listed.Partitions[1] = kadm.PartitionDetail{Topic: identityTopic, Partition: 1, Leader: 0, Replicas: []int32{0}}
+		s.see(b, 5)
+		s.listAt(2, namedRead(listed).topics)
+		require.ErrorContains(t, s.pass(t, ctx), "conflicting")
+		require.Len(t, s.delays, 4)
+		require.Empty(t, s.events)
+		require.Empty(t, s.requests)
+		require.Equal(t, idA, s.tm.applied.id)
+		require.Nil(t, s.tm.pending)
+	})
+
+	t.Run("incomplete discovery requires two complete rechecks", func(t *testing.T) {
+		s := running(t, a)
+		s.see(wrong, 5)
+		s.listAt(1, kadm.TopicDetails{identityTopic: wrong.topics[identityTopic], "other": {Topic: "other", Err: kerr.TopicAuthorizationFailed}})
+		s.listAt(2, wrong.topics)
+		s.listAt(3, a.topics)
+		require.ErrorContains(t, s.pass(t, ctx), "conflicting")
+		require.Empty(t, s.events)
+		require.Empty(t, s.requests)
+		require.Nil(t, s.tm.pending)
+	})
+
+	// Three physical partitions on two brokers require correction when healthy.
+	extra := visibleTopic(idB, 3)
+	extra.Partitions[2] = kadm.PartitionDetail{Topic: identityTopic, Partition: 2, Leader: 0, Replicas: []int32{0}}
+	lost := cloneTopics(namedRead(extra).topics)
+	p := lost[identityTopic].Partitions[1]
+	p.Err = fmt.Errorf("transient: %w", kerr.LeaderNotAvailable)
+	lost[identityTopic].Partitions[1] = p
+
+	for _, phase := range []string{"initial listing", "intermediate named", "failed retry", "partial transport reply", "predecessor recheck", "predecessor retry", "final listing"} {
+		t.Run("veto on "+phase, func(t *testing.T) {
+			s := running(t, a)
+			before := s.discoveries
+			waits := 4
+			switch phase {
+			case "initial listing":
+				s.listAt(1, lost)
+				s.see(namedRead(extra), 5)
+			case "intermediate named":
+				s.see(namedRead(extra), 2)
+				s.see(metadataRead{topics: lost}, 1)
+				s.see(namedRead(extra), 2)
+			case "failed retry":
+				s.see(namedRead(extra), 2)
+				failed := cloneTopics(lost)
+				p := failed[identityTopic].Partitions[0]
+				p.Err = kerr.ReplicaNotAvailable
+				failed[identityTopic].Partitions[0] = p
+				s.see(metadataRead{topics: failed}, 1)
+				s.see(namedRead(extra), 3)
+				waits++
+			case "partial transport reply":
+				s.see(namedRead(extra), 2)
+				partial := namedRead(visibleTopic(idB, 3)) // Only this response assigns missing broker 2.
+				partial.err = kerr.NetworkException
+				s.see(partial, 1)
+				s.see(namedRead(extra), 3)
+				waits++
+			case "predecessor recheck", "predecessor retry":
+				s.tm.ids.candidates[idB] = candidate{predatesInstall: true}
+				s.see(namedRead(extra), 5)
+				if phase == "predecessor retry" {
+					partial := namedRead(visibleTopic(idB, 3))
+					partial.err = kerr.NetworkException
+					s.see(partial, 1)
+					s.see(namedRead(extra), 1)
+					waits++
+				} else {
+					s.see(metadataRead{topics: lost}, 1)
+				}
+				waits++
+			case "final listing":
+				s.see(namedRead(extra), 5)
+				s.listAt(2, lost)
+			}
+			require.ErrorContains(t, s.pass(t, ctx), "offline")
+			require.Len(t, s.delays, waits)
+			require.Equal(t, before+2, s.discoveries)
+			require.Empty(t, s.requests)
+			require.Empty(t, s.events)
+			require.Nil(t, s.tm.pending)
+			require.Equal(t, idA, s.tm.applied.id)
+
+			s.see(namedRead(extra), 5)
+			if s.tm.ids.candidates[idB].predatesInstall {
+				s.see(namedRead(extra), 1)
+			}
+			s.see(missing, 5)
+			s.see(c, 5)
+			require.NoError(t, s.pass(t, ctx))
+			require.Equal(t, []string{"withdraw", "delete", "create", "install 2"}, s.events)
+			requireDeleteID(t, s.requests[0], idB)
+			requireManagedCreate(t, s.requests[1], 0, 1)
+		})
+	}
+
+	t.Run("offline follower on final legacy recheck", func(t *testing.T) {
+		s := running(t, legacy)
+		layout := visibleTopic(kadm.TopicID{}, 1)
+		p := layout.Partitions[0]
+		p.Replicas = []int32{0, 1}
+		layout.Partitions[0] = p
+		s.see(namedRead(layout), 5)
+		p.OfflineReplicas = []int32{1}
+		layout.Partitions[0] = p
+		s.see(namedRead(layout), 1)
+		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.Len(t, s.delays, 4)
+		require.Empty(t, s.events)
+		require.Empty(t, s.requests)
+		require.Nil(t, s.tm.pending)
+	})
+
+	t.Run("missing live target without offline flag", func(t *testing.T) {
+		s := running(t, a)
+		s.brokers[1].NodeID = 2
+		s.see(a, 5)
+		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.Empty(t, s.events)
+		require.Empty(t, s.requests)
+		require.Nil(t, s.tm.pending)
+		require.ElementsMatch(t, []int32{0, 1}, s.tm.appliedBrokers.Items())
+	})
+
+	t.Run("degraded pending delete retains target", func(t *testing.T) {
+		s := running(t, a)
+		s.see(namedRead(extra), 5)
+		s.reply = func(kmsg.Request) (kmsg.Response, error) {
+			return deleteReply(idB, kerr.TopicAuthorizationFailed.Code), nil
+		}
+		require.ErrorIs(t, s.pass(t, ctx), kerr.TopicAuthorizationFailed)
+		pending := s.tm.pending
+		target := pending.brokers
+		s.see(namedRead(extra), 4)
+		s.see(metadataRead{topics: lost}, 1)
+		s.listAt(2, namedRead(extra).topics)
+		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.Same(t, pending, s.tm.pending)
+		require.Same(t, target, s.tm.pending.brokers)
+		require.Equal(t, []string{"withdraw", "delete"}, s.events)
+		require.Len(t, s.requests, 1)
+		requireDeleteID(t, s.requests[0], idB)
+	})
+
+	for _, retry := range []struct {
+		name string
+		read metadataRead
+	}{
+		{"smaller create", missing}, {"smaller installation", b},
+	} {
+		t.Run("pending repair blocks "+retry.name, func(t *testing.T) {
+			s := running(t, a)
+			s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 2})
+			s.see(missing, 5)
+			s.reply = func(kmsg.Request) (kmsg.Response, error) { return nil, context.DeadlineExceeded }
+			require.ErrorIs(t, s.pass(t, ctx), context.DeadlineExceeded)
+			pending := s.tm.pending
+			target := pending.brokers
+			s.brokers = s.brokers[:2]
+			td := visibleTopic(idC, 2)
+			p := td.Partitions[1]
+			p.Leader = -1
+			td.Partitions[1] = p
+			s.see(namedRead(td), 1)
+			s.see(retry.read, 5)
+			require.ErrorContains(t, s.pass(t, ctx), "offline")
+			require.Same(t, pending, s.tm.pending)
+			require.Same(t, target, s.tm.pending.brokers)
+			require.ElementsMatch(t, []int32{0, 1, 2}, target.Items())
+			require.Equal(t, idA, s.tm.applied.id)
+			require.Equal(t, []string{"withdraw", "create"}, s.events)
+			require.Len(t, s.requests, 1)
+			requireManagedCreate(t, s.requests[0], 0, 1, 2)
+		})
+	}
+
+	for _, retry := range []struct {
+		name string
+		read metadataRead
+	}{
+		{"absent topic", missing}, {"smaller winner", b},
+	} {
+		t.Run("pending broker missing without replicas/"+retry.name, func(t *testing.T) {
+			s := running(t, a)
+			s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 2})
+			s.see(a, 5)
+			s.see(missing, 5)
+			s.reply = func(req kmsg.Request) (kmsg.Response, error) {
+				if _, ok := req.(*kmsg.DeleteTopicsRequest); ok {
+					return deleteReply(idA, 0), nil
+				}
+				return createReply(kerr.InvalidReplicaAssignment.Code), nil
+			}
+			require.ErrorIs(t, s.pass(t, ctx), kerr.InvalidReplicaAssignment)
+			require.Len(t, s.requests, 2)
+			requireDeleteID(t, s.requests[0], idA)
+			requireManagedCreate(t, s.requests[1], 0, 1, 2)
+			pending := s.tm.pending
+			target := pending.brokers
+
+			// Only the pending set remembers broker 2 after the failed create.
+			s.reply, s.delays = nil, nil
+			s.brokers = s.brokers[:2]
+			s.see(retry.read, 5)
+			require.ErrorContains(t, s.pass(t, ctx), "offline")
+			require.Len(t, s.delays, 4)
+			require.Same(t, pending, s.tm.pending)
+			require.Same(t, target, s.tm.pending.brokers)
+			require.ElementsMatch(t, []int32{0, 1, 2}, target.Items())
+			require.Equal(t, idA, s.tm.applied.id)
+			require.Equal(t, []string{"withdraw", "delete", "create"}, s.events)
+			require.Len(t, s.requests, 2)
+
+			s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 2})
+			s.see(missing, 5)
+			s.see(namedRead(visibleTopic(idC, 3)), 5)
+			require.NoError(t, s.pass(t, ctx))
+			require.Nil(t, s.tm.pending)
+			require.Equal(t, []string{"withdraw", "delete", "create", "create", "install 3"}, s.events)
+			requireManagedCreate(t, s.requests[2], 0, 1, 2)
+		})
+	}
+
+	t.Run("lost larger candidate prevents smaller creation", func(t *testing.T) {
+		s := running(t, a)
+		s.see(metadataRead{topics: lost}, 1)
+		s.see(missing, 5)
+		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.Len(t, s.delays, 5)
+		require.Empty(t, s.events)
+		require.Empty(t, s.requests)
+		require.Nil(t, s.tm.pending)
+		require.Equal(t, idA, s.tm.applied.id)
+	})
+
+	t.Run("confirmed absence still creates at full size", func(t *testing.T) {
+		s := running(t, a)
+		s.brokers = s.brokers[:1]
+		other := kadm.TopicDetails{"other": {Topic: "other", Partitions: kadm.PartitionDetails{
+			0: {Topic: "other", Leader: -1, Err: kerr.LeaderNotAvailable, Replicas: []int32{1}},
+		}}}
+		s.listAt(1, other)
+		s.listAt(2, other)
+		s.see(missing, 5)
+		s.see(b, 5)
+		require.NoError(t, s.pass(t, ctx))
+		require.Equal(t, []string{"withdraw", "create", "install 2"}, s.events)
+		require.Len(t, s.requests, 1)
+		requireManagedCreate(t, s.requests[0], 0, 1)
+	})
+
+	t.Run("four to three with metadata lag", func(t *testing.T) {
+		four := visibleTopic(idB, 4)
+		four.Partitions[3] = kadm.PartitionDetail{Topic: identityTopic, Partition: 3, Leader: 0, Replicas: []int32{0}}
+		oversized := namedRead(four)
+		replacement := namedRead(visibleTopic(idC, 3))
+		for _, tc := range []struct {
+			name               string
+			discovery          int
+			listing            kadm.TopicDetails
+			waits, discoveries int
+		}{
+			{"listing before delete", 1, kadm.TopicDetails{}, 12, 7},
+			{"named absence before delete", 1, oversized.topics, 13, 7},
+			{"listing after delete", 3, oversized.topics, 12, 6},
+			{"listing after reducing installed size", 3, oversized.topics, 12, 6},
+			{"listing after create", 5, kadm.TopicDetails{}, 12, 6},
+			{"retired listing after create", 5, oversized.topics, 12, 6},
+			{"named absence after create", 5, replacement.topics, 13, 7},
+			{"retired name then degraded replacement", 0, nil, 13, 6},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := newTopicScript()
+				s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 2})
+				if tc.name == "listing after reducing installed size" {
+					s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 3})
+				}
+				s.see(missing, 5)
+				s.see(namedRead(visibleTopic(idA, len(s.brokers))), 5)
+				require.NoError(t, s.pass(t, ctx))
+				s.brokers = s.brokers[:3]
+				s.events, s.requests, s.delays = nil, nil, nil
+				before := s.discoveries
+				if tc.discovery != 0 {
+					s.listAt(tc.discovery, tc.listing)
+				}
+				if tc.name == "named absence before delete" {
+					s.see(missing, 1)
+				}
+				s.see(oversized, 5)
+				winner := replacement
+				if tc.name == "retired name then degraded replacement" {
+					s.see(oversized, 1)
+					td := visibleTopic(idC, 3)
+					p := td.Partitions[1]
+					p.Leader = -1
+					td.Partitions[1] = p
+					winner = namedRead(td)
+				}
+				s.see(missing, 5)
+				if tc.name == "named absence after create" {
+					s.see(missing, 1)
+				}
+				s.see(winner, 5)
+				require.NoError(t, s.pass(t, ctx))
+				require.Equal(t, before+tc.discoveries, s.discoveries)
+				require.Len(t, s.delays, tc.waits)
+				require.Equal(t, []string{"withdraw", "delete", "create", "install 3"}, s.events)
+				require.Len(t, s.requests, 2)
+				requireDeleteID(t, s.requests[0], idB)
+				requireManagedCreate(t, s.requests[1], 0, 1, 2)
+				require.Equal(t, idC, s.tm.applied.id)
+				require.Nil(t, s.tm.pending)
+			})
+		}
+	})
+
 	t.Run("cold topic still propagating at first discovery", func(t *testing.T) {
 		s := newTopicScript()
 		s.see(missing, 1)
@@ -137,14 +496,17 @@ func testTopicRepairs(t *testing.T) {
 		p := td.Partitions[2]
 		p.Leader, p.Err = -1, kerr.LeaderNotAvailable
 		td.Partitions[2] = p
-		s.see(namedRead(td), 1)
-		require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
+		td.Partitions[3] = kadm.PartitionDetail{Topic: identityTopic, Partition: 3, Leader: 0, Replicas: []int32{0}}
+		s.see(namedRead(td), 5)
+		require.ErrorContains(t, s.pass(t, ctx), "offline")
 		require.Empty(t, s.events)
 		require.Empty(t, s.requests)
 		require.Nil(t, s.tm.pending)
 
 		s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 2})
-		s.see(namedRead(visibleTopic(idA, 3)), 5)
+		p.Leader, p.Err = 2, nil
+		td.Partitions[2] = p
+		s.see(namedRead(td), 5)
 		s.see(missing, 5)
 		s.see(namedRead(visibleTopic(idB, 3)), 5)
 		require.NoError(t, s.pass(t, ctx))
@@ -183,13 +545,14 @@ func testTopicRepairs(t *testing.T) {
 
 	t.Run("cold provisioning loses a leader in final discovery", func(t *testing.T) {
 		s := newTopicScript()
+		s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 2})
 		s.see(a, 5)
 		td := visibleTopic(idA, 2)
 		p := td.Partitions[1]
 		p.Leader = -1
 		td.Partitions[1] = p
 		s.listAt(2, namedRead(td).topics)
-		require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
+		require.ErrorContains(t, s.pass(t, ctx), "offline")
 		require.Empty(t, s.events)
 		require.Empty(t, s.requests)
 	})
@@ -344,7 +707,7 @@ func testTopicRepairs(t *testing.T) {
 			s.see(b, 5) // Stale sightings of the superseded creation.
 			s.see(c, 5)
 			if sightings == 5 {
-				s.listAt(3, kadm.TopicDetails{}) // The first recreation disappeared at final confirmation.
+				s.listAt(5, kadm.TopicDetails{}) // The first recreation disappeared at final confirmation.
 			}
 			s.reply = func(req kmsg.Request) (kmsg.Response, error) {
 				requireManagedCreate(t, req, 0, 1)
@@ -580,7 +943,7 @@ func testTopicRepairs(t *testing.T) {
 			s := running(t, a)
 			td := visibleTopic(idB, 2)
 			p := td.Partitions[1]
-			p.Err = kerr.LeaderNotAvailable
+			p.Err = kerr.ReplicaNotAvailable
 			td.Partitions[1] = p
 			if source == "named read" {
 				s.see(namedRead(td), 1)
@@ -588,7 +951,7 @@ func testTopicRepairs(t *testing.T) {
 				s.see(a, 1)
 				s.listAt(1, namedRead(td).topics)
 			}
-			require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
+			require.ErrorIs(t, s.pass(t, ctx), kerr.ReplicaNotAvailable)
 			require.Empty(t, s.events)
 
 			s.see(namedRead(visibleTopic(idC, 1)), 5)
@@ -623,7 +986,7 @@ func testTopicRepairs(t *testing.T) {
 		s.see(legacy, 1)
 		require.Error(t, s.pass(t, ctx))
 		require.Empty(t, s.events)
-		s.see(a, 5)
+		s.see(wrong, 5)
 		s.see(missing, 5)
 		s.see(b, 5)
 		require.NoError(t, s.pass(t, ctx))
@@ -671,10 +1034,10 @@ func testTopicRepairs(t *testing.T) {
 
 	t.Run("cold provisioning excludes deleted ID", func(t *testing.T) {
 		s := newTopicScript()
-		s.see(a, 5)
-		s.see(a, 1)
+		s.see(wrong, 5)
+		s.see(wrong, 1)
 		s.see(missing, 5)
-		s.see(a, 5)
+		s.see(wrong, 5)
 		s.see(b, 5)
 		require.NoError(t, s.pass(t, ctx))
 		require.Equal(t, []string{"withdraw", "delete", "create", "install 2"}, s.events)
@@ -813,11 +1176,11 @@ func testTopicRepairs(t *testing.T) {
 
 	t.Run("failed delete retries only confirmed original", func(t *testing.T) {
 		s := newTopicScript()
-		s.see(a, 5)
+		s.see(wrong, 5)
 		s.reply = func(kmsg.Request) (kmsg.Response, error) { return nil, context.DeadlineExceeded }
 		require.ErrorIs(t, s.pass(t, ctx), context.DeadlineExceeded)
 		s.reply = nil
-		s.see(a, 5)
+		s.see(wrong, 5)
 		s.see(missing, 5)
 		s.see(b, 5)
 		require.NoError(t, s.pass(t, ctx))
@@ -864,7 +1227,7 @@ func testTopicRepairs(t *testing.T) {
 	} {
 		t.Run("legacy "+tc.name, func(t *testing.T) {
 			s := newTopicScript()
-			layout := legacy
+			layout := namedRead(visibleTopic(kadm.TopicID{}, 1))
 			if !tc.cold {
 				s = running(t, legacy)
 				s.brokers[1].NodeID = 2
@@ -886,6 +1249,9 @@ func testTopicRepairs(t *testing.T) {
 				s.see(layout, 6)
 				s.see(missing, 5)
 				events = append(events, "delete "+identityTopic, "create")
+			}
+			if tc.cold {
+				layout = legacy
 			}
 			s.see(layout, 5)
 			require.NoError(t, s.pass(t, ctx))
@@ -910,9 +1276,10 @@ func testTopicRepairs(t *testing.T) {
 
 	t.Run("legacy revalidation and quiet learning", func(t *testing.T) {
 		s := newTopicScript()
-		s.see(legacy, 6)
+		small := namedRead(visibleTopic(kadm.TopicID{}, 1))
+		s.see(small, 6)
 		s.see(missing, 2)
-		s.see(legacy, 5) // Lagging brokers can still report the deleted log.
+		s.see(small, 5) // Lagging brokers can still report the deleted log.
 		s.see(missing, 5)
 		s.see(legacy, 5)
 		require.NoError(t, s.pass(t, ctx))
