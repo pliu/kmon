@@ -333,6 +333,9 @@ func TestProcess(t *testing.T) {
 				{"consumer key", `{` + source + `,"consumerKafkaConfig":{"seedBrokers":["SEED"],"extra":"private-value"},"consumerMonitoringTopic":"private-destination"}`, "extra"},
 				{"trailing", `{` + source + `} null`, "trailing input"},
 				{"null", "null", "one JSON configuration object"},
+				{"null frequency", `{` + source + `,"sampleFrequencyMs":null}`, "sampleFrequencyMs expected integer"},
+				{"null window", `{` + source + `,"statsWindowSeconds":null}`, "statsWindowSeconds expected integer"},
+				{"null reconciliation", `{` + source + `,"topicReconciliationFrequencyMin":null}`, "topicReconciliationFrequencyMin expected integer"},
 				{"wrong type", `{` + source + `,"statsWindowSeconds":"private-value"}`, "statsWindowSeconds"},
 				{"overflow", `{` + source + `,"sampleFrequencyMs":987654321098765432109876}`, "sampleFrequencyMs"},
 			} {

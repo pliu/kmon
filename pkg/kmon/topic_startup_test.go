@@ -25,17 +25,17 @@ func reversedTopic(id kadm.TopicID) kadm.TopicDetail {
 }
 
 func (s *topicScript) bindService(k *KMon) {
+	recordWithdrawal, recordInstall := s.tm.changeDetectedCallback, s.tm.doneReconcilingCallback
+	k.registerManagerCallbacks()
 	withdraw, install := s.tm.changeDetectedCallback, s.tm.doneReconcilingCallback
 	s.tm.changeDetectedCallback = func() {
+		recordWithdrawal()
 		withdraw()
-		k.changeDetectedCallback()
 	}
 	s.tm.doneReconcilingCallback = func(n int) {
+		recordInstall(n)
 		install(n)
-		k.doneReconcilingCallback(n)
 	}
-	s.tm.activeIncident = k.activeIncident
-	s.tm.placementConfirmed = k.placementConfirmed
 }
 
 func testStartupReuse(t *testing.T) {
@@ -109,6 +109,44 @@ func testStartupReuse(t *testing.T) {
 		})
 	}
 
+	t.Run("legacy leader missing from live brokers", func(t *testing.T) {
+		s := newTopicScript()
+		check := trackReconciliation(t, s.tm)
+		topic := namedRead(visibleTopic(kadm.TopicID{}, 3))
+		offline := kadm.BrokerDetails{{NodeID: 0}, {NodeID: 2}}
+		healthy := kadm.BrokerDetails{{NodeID: 0}, {NodeID: 1}, {NodeID: 2}}
+		s.brokers = offline
+		s.see(topic, 1)
+		err := s.pass(t, ctx)
+		require.ErrorIs(t, err, kerr.LeaderNotAvailable)
+		require.ErrorContains(t, err, `"producer"[1]`)
+		require.Empty(t, s.events)
+		require.Empty(t, s.requests)
+		require.Nil(t, s.tm.pending)
+		require.False(t, s.tm.applied.present)
+		check(0, 1, 0)
+
+		// The loss can also first appear in the final broker list.
+		s.brokers = healthy
+		s.onConfig = func(context.Context) { s.brokers = offline }
+		s.see(topic, 5)
+		s.configReplies = []configReply{matchingSettings()}
+		require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
+		require.Empty(t, s.events)
+		require.Empty(t, s.requests)
+		require.Nil(t, s.tm.pending)
+		check(0, 2, 0)
+
+		s.brokers = healthy
+		s.onConfig = nil
+		s.see(topic, 5)
+		s.configReplies = []configReply{matchingSettings()}
+		require.NoError(t, s.pass(t, ctx))
+		require.Equal(t, []string{"install 3"}, s.events)
+		require.Empty(t, s.requests)
+		check(0, 2, 1)
+	})
+
 	for _, tc := range []struct {
 		path   string
 		leader int32
@@ -117,6 +155,7 @@ func testStartupReuse(t *testing.T) {
 		{"named", -1, nil},
 		{"listing", -1, fmt.Errorf("broker: %w", kerr.LeaderNotAvailable)},
 		{"both", 1, kerr.LeaderNotAvailable},
+		{"leader missing from live brokers", 1, nil},
 		{"final discovery", -1, kerr.LeaderNotAvailable},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
@@ -469,7 +508,7 @@ func testStartupCorrection(t *testing.T) {
 		}
 		s.brokers = s.brokers[:1]
 		for range 2 {
-			require.ErrorContains(t, attempt(), "offline")
+			require.ErrorContains(t, attempt(), "broker 1")
 			require.Empty(t, s.events)
 			require.Empty(t, s.requests)
 			require.Nil(t, s.tm.pending)
@@ -484,7 +523,7 @@ func testStartupCorrection(t *testing.T) {
 		require.Equal(t, &removalTarget{id: id, startup: true}, pending.removal)
 		s.brokers = s.brokers[:1]
 		for range 2 {
-			require.ErrorContains(t, attempt(), "offline")
+			require.ErrorContains(t, attempt(), "broker 1")
 			require.Same(t, pending, s.tm.pending)
 			require.ElementsMatch(t, []int32{0, 1}, s.tm.pending.brokers.Items())
 		}

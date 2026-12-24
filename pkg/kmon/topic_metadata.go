@@ -25,8 +25,7 @@ type topicObservation struct {
 // even when a partition cannot currently serve probes.
 type topicSnapshot struct {
 	topicObservation
-	layout   []partitionSnapshot
-	degraded bool
+	layout []partitionSnapshot
 }
 
 type partitionSnapshot struct {
@@ -62,8 +61,8 @@ func (tm *TopicManager) readTopic(ctx context.Context, pass *topicPass) (topicSn
 	for _, detail := range topics {
 		tm.ids.noteSupport(detail.ID)
 	}
-	if pass != nil && ok {
-		pass.recordNamed(td)
+	if pass != nil {
+		pass.recordManaged("named metadata", td, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return topicSnapshot{}, err
@@ -112,7 +111,6 @@ func validateTopic(name string, td kadm.TopicDetail) (topicSnapshot, error) {
 		}
 		snapshot.layout[i] = part
 		usable = usable || part.available
-		snapshot.degraded = snapshot.degraded || !part.available || len(p.OfflineReplicas) > 0
 		if !part.available && loss == nil {
 			cause := p.Err
 			if cause == nil {
@@ -159,7 +157,20 @@ type brokerDiscovery struct {
 	ids              *set.Set[int32]
 	incomplete       bool
 	presenceConflict bool
-	offline          bool
+}
+
+// A smaller live set cannot cover the target size. Identify a missing
+// broker without treating an equal-size membership change as an outage.
+func (d *brokerDiscovery) offline(targets *set.Set[int32]) error {
+	if d.live.Len() >= targets.Len() {
+		return nil
+	}
+	for _, id := range targets.Items() {
+		if !d.live.Contains(id) {
+			return fmt.Errorf("broker %d missing from live broker list", id)
+		}
+	}
+	return nil
 }
 
 // Topic and partition errors need not hide replica assignments. Collect
@@ -184,6 +195,7 @@ func (d *brokerDiscovery) addReplicas(name string, td kadm.TopicDetail) {
 
 // Compare physical membership separately from identity. Leadership can
 // move between requests, but at least one index must be usable in both.
+// Without a topic ID every index needs live leadership on both reads.
 func (d *brokerDiscovery) corroborate(name string, named topicSnapshot) error {
 	if d.presenceConflict || !named.present {
 		return nil // The caller handles propagation with paced named reads.
@@ -198,9 +210,11 @@ func (d *brokerDiscovery) corroborate(name string, named topicSnapshot) error {
 		if !slices.Equal(p.replicas, q.replicas) {
 			return fmt.Errorf("conflicting replicas for %q[%d]: named %v, listed %v", name, i, p.replicas, q.replicas)
 		}
-		if p.available && q.available && d.live.Contains(p.leader) && d.live.Contains(q.leader) {
-			common = true
+		live := p.available && q.available && d.live.Contains(p.leader) && d.live.Contains(q.leader)
+		if !live && named.id == (kadm.TopicID{}) {
+			return fmt.Errorf("metadata for %q[%d]: %w", name, i, kerr.LeaderNotAvailable)
 		}
+		common = common || live
 	}
 	if !common {
 		return fmt.Errorf("no common live leader for %q: %w", name, kerr.LeaderNotAvailable)
@@ -253,6 +267,7 @@ func (pass *topicPass) getAllBrokers(ctx context.Context, observed topicSnapshot
 		if td.Topic == name && td.Err == nil {
 			pass.ids.rememberCandidate(td.ID)
 		}
+		pass.recordManaged("topic listing", td, nil)
 		d.listed, err = validateTopic(name, td)
 		if err != nil {
 			return nil, fmt.Errorf("discover brokers: %w", err)
@@ -265,13 +280,7 @@ func (pass *topicPass) getAllBrokers(ctx context.Context, observed topicSnapshot
 			}
 		}
 	}
-	d.offline = observed.degraded || d.listed.degraded || d.ids.Len() > d.live.Len()
-	// A failed create can leave no replicas identifying a missing broker.
-	// A smaller live set cannot cover the pending assignment.
-	if pass.pending != nil && d.live.Len() < pass.pending.brokers.Len() {
-		d.offline = true
-	}
-	pass.recordDiscovery(d, observed)
+	pass.recordDiscovery(d)
 	if observed.present && pass.ids.unexpectedZero(observed.id) {
 		return nil, fmt.Errorf("missing ID for %q on a cluster reporting topic IDs", pass.topicName)
 	}

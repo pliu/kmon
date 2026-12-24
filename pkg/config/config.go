@@ -53,10 +53,26 @@ func (cfg *KMonConfig) GetTopicReconciliationFrequencyMin() int {
 
 const jsonRequirement = "one JSON configuration object is required"
 
+// encoding/json silently ignores null for int fields. Check each occurrence
+// so even a repeated key cannot hide an invalid timing.
+type timing int
+
+func (t *timing) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return &json.UnmarshalTypeError{Value: "null", Type: reflect.TypeOf(0)}
+	}
+	return json.Unmarshal(data, (*int)(t))
+}
+
 func GetKMonConfigFromBytes(data *[]byte) (*KMonConfig, error) {
 	decoder := json.NewDecoder(bytes.NewReader(*data))
 	decoder.DisallowUnknownFields()
-	var cfg *KMonConfig
+	var cfg *struct {
+		KMonConfig
+		Frequency      timing `json:"sampleFrequencyMs"`
+		Window         timing `json:"statsWindowSeconds"`
+		Reconciliation timing `json:"topicReconciliationFrequencyMin"`
+	}
 	if err := decoder.Decode(&cfg); err != nil {
 		return nil, configDecodeError(err)
 	}
@@ -66,7 +82,10 @@ func GetKMonConfigFromBytes(data *[]byte) (*KMonConfig, error) {
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return nil, errors.New(jsonRequirement + ": unexpected trailing input")
 	}
-	return cfg, nil
+	cfg.SampleFrequencyMs = int(cfg.Frequency)
+	cfg.StatsWindowSeconds = int(cfg.Window)
+	cfg.TopicReconciliationFrequencyMin = int(cfg.Reconciliation)
+	return &cfg.KMonConfig, nil
 }
 
 // Decoder messages can include input characters and entire numeric values.

@@ -32,7 +32,7 @@ For the repository's dedicated local cluster, reserve `kmon-probe` exclusively f
 | `statsWindowSeconds` | Latency statistics window, default 60 seconds. |
 | `topicReconciliationFrequencyMin` | Time between scheduled topic checks, default 60 minutes. |
 
-Use positive integers for timing settings. Zero or omission selects the default.
+Use positive integers for timing settings. Zero or omission selects the default. An explicit `null` causes startup to fail.
 
 **Before upgrading**, check the top level and both Kafka objects for previously ignored keys. Unknown settings now abort startup before kmon contacts Kafka. Correct misspellings such as `sampleFrequencyMillis` to `sampleFrequencyMs`. The `tls` and `sasl` settings are unsupported.
 
@@ -52,6 +52,8 @@ On a healthy or degraded restart, kmon reuses the existing log and preserves its
 
 - There is one partition per discovered broker and one replica per partition. The assignments cover every broker ID exactly once, including known offline brokers, in any order.
 - The effective settings are `message.timestamp.type=LogAppendTime`, `min.insync.replicas=1` and `retention.ms=1800000` (30 minutes). Inherited values count.
+
+If a partition leader is unavailable or missing from Kafka's live broker list, reuse requires a consistent nonzero topic ID and at least one partition with a live leader. On older clusters without topic IDs, kmon waits for all leaders to be live. A leader, replica or broker availability error during confirmation defers destructive repair until a fresh healthy check, even if a retry succeeds.
 
 To restart, stop the previous instance, keep the producer topic in place and start kmon with the same name and reachable seed brokers. Verify that the Kafka topic ID stays the same and that probes resume after warmup. Each process starts a fresh monitor with its own UUID as the probe key and empty latency windows. If the assignment or settings are incompatible, kmon waits for healthy, consistent metadata before correction. A missing topic requires creation at the full discovered size, which can fail until an offline broker returns.
 
@@ -222,13 +224,15 @@ go test -count=1 -v -run '^(TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon
 make unit_tests
 ```
 
-For acceptance, require empty formatting output and run both vet modes, tagged lint, the unit target above, race checks and the build.
+For acceptance, require empty formatting output and run all three vet modes, tagged lint, the unit target above, race checks and the build. The combined tags check the broker-outage driver without running it or contacting Kafka.
 
 ```sh
 gofmt -l main.go main_test.go internal pkg
 go vet ./...
 go vet -tags integration ./...
+go vet -tags integration,brokeroutage ./...
 golangci-lint run --build-tags integration
+golangci-lint run --build-tags integration,brokeroutage
 make unit_tests
 go test -race -count=1 ./...
 go test -race -count=20 -run '^(TestMonitorCancellation|TestProbeDeadline|TestProbeDeadlineCancellation|TestFetchRecovery|TestTopicIdentity)$' ./pkg/kmon

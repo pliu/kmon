@@ -14,9 +14,9 @@ import (
 // discovery, but cannot erase evidence that a correction would be unsafe.
 type topicPass struct {
 	*TopicManager
-	degraded     bool
-	targetSize   int // established before confirmation or by a healthy correction
-	largest      int // also includes unconfirmed sightings for the outage veto
+	degradation  error // first reason a destructive correction is unsafe
+	targetSize   int   // established before confirmation or by a healthy correction
+	largest      int   // also includes unconfirmed sightings for the outage veto
 	deleted      topicObservation
 	seenReplicas map[int32]struct{}
 }
@@ -46,35 +46,58 @@ func (pass *topicPass) superseded(id kadm.TopicID, partitions int) bool {
 		(pass.deleted.present && pass.deleted.id == id && pass.deleted.partitions == partitions)
 }
 
+func availabilityError(err error) bool {
+	return errors.Is(err, kerr.LeaderNotAvailable) || errors.Is(err, kerr.ReplicaNotAvailable) ||
+		errors.Is(err, kerr.BrokerNotAvailable)
+}
+
 // Even failed or superseded observations can veto a correction. Their
 // replica IDs are never used to size a different candidate's assignment.
-func (pass *topicPass) recordNamed(td kadm.TopicDetail) {
+func (pass *topicPass) recordManaged(source string, td kadm.TopicDetail, requestErr error) {
 	if !pass.superseded(td.ID, len(td.Partitions)) {
 		pass.largest = max(pass.largest, len(td.Partitions))
 	}
-	for _, p := range td.Partitions {
-		if p.Leader == -1 || errors.Is(p.Err, kerr.LeaderNotAvailable) || len(p.OfflineReplicas) > 0 {
-			pass.degraded = true
+	// A retryable failure may carry no topic or partition details.
+	for _, err := range []error{requestErr, td.Err} {
+		if pass.degradation == nil && availabilityError(err) {
+			pass.degradation = fmt.Errorf("%s: %w", source, err)
 		}
+	}
+	for i, p := range td.Partitions {
 		for _, id := range p.Replicas {
 			if id >= 0 {
 				pass.seenReplicas[id] = struct{}{}
 			}
 		}
+		if pass.degradation != nil {
+			continue
+		}
+		switch {
+		case availabilityError(p.Err):
+			pass.degradation = fmt.Errorf("%s partition %d: %w", source, i, p.Err)
+		case p.Leader == -1:
+			pass.degradation = fmt.Errorf("%s partition %d: %w", source, i, kerr.LeaderNotAvailable)
+		case len(p.OfflineReplicas) > 0:
+			pass.degradation = fmt.Errorf("%s partition %d: offline replica %d", source, i, p.OfflineReplicas[0])
+		}
 	}
 }
 
-func (pass *topicPass) recordDiscovery(d *brokerDiscovery, observed topicSnapshot) {
-	pass.largest = max(pass.largest, observed.partitions, d.ids.Len())
-	if !pass.superseded(d.listed.id, d.listed.partitions) {
-		pass.largest = max(pass.largest, d.listed.partitions)
+func (pass *topicPass) recordDiscovery(d *brokerDiscovery) {
+	pass.largest = max(pass.largest, d.ids.Len())
+	if pass.degradation != nil {
+		return
 	}
-	pass.degraded = pass.degraded || d.offline
 	for id := range pass.seenReplicas {
 		if !d.live.Contains(id) {
-			pass.degraded = true
-			break
+			pass.degradation = fmt.Errorf("assigned broker %d missing from live broker list", id)
+			return
 		}
+	}
+	pass.degradation = d.offline(d.ids)
+	if pass.degradation == nil && pass.pending != nil {
+		// A failed create can leave no replicas identifying a missing broker.
+		pass.degradation = d.offline(pass.pending.brokers)
 	}
 }
 
@@ -155,9 +178,9 @@ func (tm *TopicManager) reconcileTopic(ctx context.Context, early bool) error {
 		}
 		// Include even the last predecessor or legacy recheck in the veto.
 		// Confirmed absence can still be filled at the full target size.
-		if pass.degraded && (change.remove || brokers.ids.Len() < pass.largest ||
+		if pass.degradation != nil && (change.remove || brokers.ids.Len() < pass.largest ||
 			(tm.pending != nil && !brokers.ids.Equals(tm.pending.brokers))) {
-			return errors.New("cannot correct topic while a target broker is offline")
+			return fmt.Errorf("cannot correct topic: %w", pass.degradation)
 		}
 		if startup && !change.remove {
 			tm.installTopic(next, brokers.ids)
@@ -328,7 +351,7 @@ func (pass *topicPass) confirmChange(ctx context.Context, obs topicSnapshot, bro
 	}
 	// A retry during the extra read may also have exposed an offline
 	// target. There is no subsequent listing to check it against.
-	pass.recordDiscovery(brokers, next)
+	pass.recordDiscovery(brokers)
 	if err := brokers.corroborate(pass.topicName, next); err != nil {
 		return topicSnapshot{}, false, err
 	}

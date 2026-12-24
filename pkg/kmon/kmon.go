@@ -46,12 +46,15 @@ func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, erro
 	}, nil
 }
 
-func (k *KMon) Start() {
+func (k *KMon) registerManagerCallbacks() {
 	k.topicManager.changeDetectedCallback = k.changeDetectedCallback
 	k.topicManager.doneReconcilingCallback = k.doneReconcilingCallback
 	k.topicManager.placementConfirmed = k.placementConfirmed
 	k.topicManager.activeIncident = k.activeIncident
+}
 
+func (k *KMon) Start() {
+	k.registerManagerCallbacks()
 	k.topicManager.Start(k.rootCtx)
 	// Callbacks have stopped, but the last monitor may still be starting.
 	if m := k.currentMonitor(); m != nil {

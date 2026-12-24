@@ -182,7 +182,32 @@ func testTopicRepairs(t *testing.T) {
 	p.Err = fmt.Errorf("transient: %w", kerr.LeaderNotAvailable)
 	lost[identityTopic].Partitions[1] = p
 
-	for _, phase := range []string{"initial listing", "intermediate named", "failed retry", "partial transport reply", "predecessor recheck", "predecessor retry", "final listing"} {
+	replicaError := func(topics kadm.TopicDetails) metadataRead {
+		failed := cloneTopics(topics)
+		p := failed[identityTopic].Partitions[0]
+		p.Err = fmt.Errorf("transient: %w", kerr.ReplicaNotAvailable)
+		failed[identityTopic].Partitions[0] = p
+		return metadataRead{topics: failed}
+	}
+	partial := namedRead(visibleTopic(idB, 3)) // Only this response assigns missing broker 2.
+	partial.err = kerr.NetworkException
+	for _, tc := range []struct {
+		phase string
+		retry metadataRead
+	}{
+		{phase: "initial listing"},
+		{phase: "intermediate named"},
+		{"topic leader error", namedRead(kadm.TopicDetail{Topic: identityTopic, Err: fmt.Errorf("transient: %w", kerr.LeaderNotAvailable)})},
+		{"partition replica error", replicaError(namedRead(extra).topics)},
+		{"replica error before leader loss", replicaError(namedRead(extra).topics)},
+		{"failed retry", replicaError(lost)},
+		{"request broker error", metadataRead{err: kerr.BrokerNotAvailable}},
+		{"partial transport reply", partial},
+		{phase: "predecessor recheck"},
+		{phase: "predecessor retry"},
+		{phase: "final listing"},
+	} {
+		phase := tc.phase
 		t.Run("veto on "+phase, func(t *testing.T) {
 			s := running(t, a)
 			before := s.discoveries
@@ -195,28 +220,10 @@ func testTopicRepairs(t *testing.T) {
 				s.see(namedRead(extra), 2)
 				s.see(metadataRead{topics: lost}, 1)
 				s.see(namedRead(extra), 2)
-			case "failed retry":
-				s.see(namedRead(extra), 2)
-				failed := cloneTopics(lost)
-				p := failed[identityTopic].Partitions[0]
-				p.Err = kerr.ReplicaNotAvailable
-				failed[identityTopic].Partitions[0] = p
-				s.see(metadataRead{topics: failed}, 1)
-				s.see(namedRead(extra), 3)
-				waits++
-			case "partial transport reply":
-				s.see(namedRead(extra), 2)
-				partial := namedRead(visibleTopic(idB, 3)) // Only this response assigns missing broker 2.
-				partial.err = kerr.NetworkException
-				s.see(partial, 1)
-				s.see(namedRead(extra), 3)
-				waits++
 			case "predecessor recheck", "predecessor retry":
 				s.tm.ids.candidates[idB] = candidate{predatesInstall: true}
 				s.see(namedRead(extra), 5)
 				if phase == "predecessor retry" {
-					partial := namedRead(visibleTopic(idB, 3))
-					partial.err = kerr.NetworkException
 					s.see(partial, 1)
 					s.see(namedRead(extra), 1)
 					waits++
@@ -227,8 +234,31 @@ func testTopicRepairs(t *testing.T) {
 			case "final listing":
 				s.see(namedRead(extra), 5)
 				s.listAt(2, lost)
+			default:
+				// The failed read is retried between healthy sightings.
+				s.see(namedRead(extra), 2)
+				s.see(tc.retry, 1)
+				s.see(namedRead(extra), 3)
+				if phase == "replica error before leader loss" {
+					s.listAt(2, lost)
+				}
+				waits++
 			}
-			require.ErrorContains(t, s.pass(t, ctx), "offline")
+			err := s.pass(t, ctx)
+			require.ErrorContains(t, err, "cannot correct topic")
+			switch phase {
+			case "partition replica error", "replica error before leader loss":
+				require.ErrorContains(t, err, "partition 0")
+				require.ErrorIs(t, err, kerr.ReplicaNotAvailable)
+			case "request broker error":
+				require.ErrorIs(t, err, kerr.BrokerNotAvailable)
+			case "partial transport reply", "predecessor retry":
+				require.ErrorContains(t, err, "broker 2")
+			case "failed retry":
+				require.ErrorContains(t, err, "partition")
+			default:
+				require.ErrorIs(t, err, kerr.LeaderNotAvailable)
+			}
 			require.Len(t, s.delays, waits)
 			require.Equal(t, before+2, s.discoveries)
 			require.Empty(t, s.requests)
@@ -259,7 +289,9 @@ func testTopicRepairs(t *testing.T) {
 		p.OfflineReplicas = []int32{1}
 		layout.Partitions[0] = p
 		s.see(namedRead(layout), 1)
-		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		err := s.pass(t, ctx)
+		require.ErrorContains(t, err, "partition 0")
+		require.ErrorContains(t, err, "offline replica 1")
 		require.Len(t, s.delays, 4)
 		require.Empty(t, s.events)
 		require.Empty(t, s.requests)
@@ -270,7 +302,7 @@ func testTopicRepairs(t *testing.T) {
 		s := running(t, a)
 		s.brokers[1].NodeID = 2
 		s.see(a, 5)
-		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.ErrorContains(t, s.pass(t, ctx), "broker 1")
 		require.Empty(t, s.events)
 		require.Empty(t, s.requests)
 		require.Nil(t, s.tm.pending)
@@ -289,7 +321,7 @@ func testTopicRepairs(t *testing.T) {
 		s.see(namedRead(extra), 4)
 		s.see(metadataRead{topics: lost}, 1)
 		s.listAt(2, namedRead(extra).topics)
-		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
 		require.Same(t, pending, s.tm.pending)
 		require.Same(t, target, s.tm.pending.brokers)
 		require.Equal(t, []string{"withdraw", "delete"}, s.events)
@@ -318,7 +350,7 @@ func testTopicRepairs(t *testing.T) {
 			td.Partitions[1] = p
 			s.see(namedRead(td), 1)
 			s.see(retry.read, 5)
-			require.ErrorContains(t, s.pass(t, ctx), "offline")
+			require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
 			require.Same(t, pending, s.tm.pending)
 			require.Same(t, target, s.tm.pending.brokers)
 			require.ElementsMatch(t, []int32{0, 1, 2}, target.Items())
@@ -357,7 +389,7 @@ func testTopicRepairs(t *testing.T) {
 			s.reply, s.delays = nil, nil
 			s.brokers = s.brokers[:2]
 			s.see(retry.read, 5)
-			require.ErrorContains(t, s.pass(t, ctx), "offline")
+			require.ErrorContains(t, s.pass(t, ctx), "broker 2")
 			require.Len(t, s.delays, 4)
 			require.Same(t, pending, s.tm.pending)
 			require.Same(t, target, s.tm.pending.brokers)
@@ -380,13 +412,52 @@ func testTopicRepairs(t *testing.T) {
 		s := running(t, a)
 		s.see(metadataRead{topics: lost}, 1)
 		s.see(missing, 5)
-		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
 		require.Len(t, s.delays, 5)
 		require.Empty(t, s.events)
 		require.Empty(t, s.requests)
 		require.Nil(t, s.tm.pending)
 		require.Equal(t, idA, s.tm.applied.id)
 	})
+
+	for _, source := range []string{"named", "listing"} {
+		t.Run("missing broker previously seen only in "+source, func(t *testing.T) {
+			s := newTopicScript()
+			s.brokers = append(s.brokers, kadm.BrokerDetail{NodeID: 2})
+			three := namedRead(visibleTopic(idB, 3))
+			// Only one metadata path sees the assignment at discovery two.
+			s.see(missing, 4)
+			if source == "named" {
+				s.see(three, 1)
+				s.listAt(2, kadm.TopicDetails{})
+			} else {
+				s.see(missing, 1)
+				s.listAt(2, three.topics)
+			}
+			// Broker 2 leaves before the next sequence confirms absence.
+			s.read = func(ctx context.Context, names ...string) (kadm.TopicDetails, error) {
+				if s.discoveries == 2 && len(names) > 0 {
+					s.brokers = s.brokers[:2]
+				}
+				return s.defaultTopics(ctx, names...)
+			}
+			s.see(missing, 5)
+			require.ErrorContains(t, s.pass(t, ctx), "broker 2")
+			require.Len(t, s.delays, 9)
+			require.Equal(t, 4, s.discoveries)
+			require.Empty(t, s.events)
+			require.Empty(t, s.requests)
+			require.Nil(t, s.tm.pending)
+
+			// A fresh pass can provision the confirmed two-broker cluster.
+			s.see(missing, 5)
+			s.see(c, 5)
+			require.NoError(t, s.pass(t, ctx))
+			require.Equal(t, []string{"withdraw", "create", "install 2"}, s.events)
+			require.Len(t, s.requests, 1)
+			requireManagedCreate(t, s.requests[0], 0, 1)
+		})
+	}
 
 	t.Run("confirmed absence still creates at full size", func(t *testing.T) {
 		s := running(t, a)
@@ -491,7 +562,7 @@ func testTopicRepairs(t *testing.T) {
 		td.Partitions[2] = p
 		td.Partitions[3] = kadm.PartitionDetail{Topic: identityTopic, Partition: 3, Leader: 0, Replicas: []int32{0}}
 		s.see(namedRead(td), 5)
-		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.ErrorIs(t, s.pass(t, ctx), kerr.LeaderNotAvailable)
 		require.Empty(t, s.events)
 		require.Empty(t, s.requests)
 		require.Nil(t, s.tm.pending)
@@ -519,7 +590,7 @@ func testTopicRepairs(t *testing.T) {
 			replicated.Partitions[i] = p
 		}
 		s.see(namedRead(replicated), 5)
-		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		require.ErrorContains(t, s.pass(t, ctx), "offline replica 2")
 		require.Empty(t, s.events)
 		require.Empty(t, s.requests)
 
@@ -545,7 +616,9 @@ func testTopicRepairs(t *testing.T) {
 		p.Leader = -1
 		td.Partitions[1] = p
 		s.listAt(2, namedRead(td).topics)
-		require.ErrorContains(t, s.pass(t, ctx), "offline")
+		err := s.pass(t, ctx)
+		require.ErrorContains(t, err, "topic listing partition 1")
+		require.ErrorIs(t, err, kerr.LeaderNotAvailable)
 		require.Empty(t, s.events)
 		require.Empty(t, s.requests)
 	})

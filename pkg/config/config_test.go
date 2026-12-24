@@ -16,6 +16,7 @@ func TestJSONConfig(t *testing.T) {
 		want        KMonConfig
 	}{
 		{"empty object", " \t{}\r\n", KMonConfig{}},
+		{"zero timings", `{"sampleFrequencyMs":0,"statsWindowSeconds":0,"topicReconciliationFrequencyMin":0}`, KMonConfig{}},
 		{"test_config.json", string(example), KMonConfig{
 			ProducerKafkaConfig:     local,
 			ProducerMonitoringTopic: "real-run",
@@ -50,10 +51,12 @@ func TestJSONConfig(t *testing.T) {
 		}},
 		{"case and duplicates", `{
 			"PRODUCERKAFKACONFIG":{"SeedBrokers":["localhost:10000"]},
-			"producerMonitoringTopic":"first","producerMonitoringTopic":"last"
+			"producerMonitoringTopic":"first","producerMonitoringTopic":"last",
+			"sampleFrequencyMs":10,"SAMPLEFREQUENCYMS":25
 		}`, KMonConfig{
 			ProducerKafkaConfig:     local,
 			ProducerMonitoringTopic: "last",
+			SampleFrequencyMs:       25,
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,6 +86,11 @@ func TestJSONConfig(t *testing.T) {
 		{"extra scalar", `{} "private"`, "trailing input"},
 		{"garbage", `{} private`, "trailing input"},
 		{"overflow", `{"sampleFrequencyMs":` + overflow + `}`, "sampleFrequencyMs expected integer"},
+		{"null frequency", `{"sampleFrequencyMs":null}`, "sampleFrequencyMs expected integer"},
+		{"null window", `{"statsWindowSeconds":null}`, "statsWindowSeconds expected integer"},
+		{"null reconciliation", `{"topicReconciliationFrequencyMin":null}`, "topicReconciliationFrequencyMin expected integer"},
+		{"null before duplicate", `{"SAMPLEFREQUENCYMS":null,"sampleFrequencyMs":100}`, "sampleFrequencyMs expected integer"},
+		{"null after duplicate", `{"statsWindowSeconds":5,"statsWindowSeconds":null}`, "statsWindowSeconds expected integer"},
 		{"wrong interval", `{"statsWindowSeconds":"private"}`, "statsWindowSeconds expected integer"},
 		{"wrong topic", `{"producerMonitoringTopic":` + overflow + `}`, "producerMonitoringTopic expected string"},
 		{"wrong Kafka config", `{"consumerKafkaConfig":"private"}`, "consumerKafkaConfig expected object"},

@@ -90,12 +90,13 @@ func testConfirmedPlacement(t *testing.T) {
 		runPromptly(t, k.monitorWG.Wait)
 	})
 	confirmed := 0
+	placementConfirmed := s.tm.placementConfirmed
 	s.tm.placementConfirmed = func(topic topicSnapshot) {
 		require.NotNil(t, k.currentMonitor())
 		require.Equal(t, s.tm.applied, topic.topicObservation)
 		require.Nil(t, s.tm.pending)
 		confirmed++
-		k.placementConfirmed(topic)
+		placementConfirmed(topic)
 	}
 	checkReads := func(want ...string) {
 		t.Helper()
