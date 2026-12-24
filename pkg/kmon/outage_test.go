@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pliu/kmon/internal/stats"
+	"github.com/pliu/kmon/pkg/stats"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
 )

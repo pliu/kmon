@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/phuslu/log"
-	"github.com/pliu/kmon/internal/set"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/pliu/kmon/pkg/config"
+	"github.com/pliu/kmon/pkg/set"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"

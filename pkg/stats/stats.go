@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/benbjohnson/clock"
-	"github.com/pliu/kmon/internal/ring"
-	"github.com/pliu/kmon/internal/sorted_list"
+	"github.com/pliu/kmon/pkg/ring"
+	"github.com/pliu/kmon/pkg/sorted_list"
 )
 
 type timeSource interface {

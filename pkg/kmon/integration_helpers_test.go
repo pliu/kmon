@@ -18,8 +18,8 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
-	"github.com/pliu/kmon/internal/stats"
 	"github.com/pliu/kmon/pkg/config"
+	"github.com/pliu/kmon/pkg/stats"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"

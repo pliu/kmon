@@ -13,7 +13,7 @@ Keep `clients.KgoClient` limited to `Produce(ctx, record, callback)`, `PollFetch
 | `GetFranzGoClient(cfg, consumeTopics...)` | Return `*kgo.Client` or construction error. Use configured seeds, manual partitioning, reset at end and optional named subscriptions. |
 | `GetProbeClient(cfg, capacity, budget, consumeTopics...)` | Use the common options plus `MaxBufferedRecords` at capacity and both `RecordDeliveryTimeout` and `ProduceRequestTimeout` at the supplied budget, five seconds in production. |
 
-Preserve franz-go v1.19.5 defaults for acknowledgements, idempotence, retries and flushing. Leave automatic topic creation disabled for subscriptions and metadata lookups. Subscribed clients already disable incremental fetch sessions, keep retryable fetch errors and install the `internal/fetchready.Signal` hook and context. Preserve the [buffered-record wakeup](fetch-recovery.md) for healthy peers. Keep `kadm` v1.16.1 and `kmsg` v1.11.2.
+Preserve franz-go v1.19.5 defaults for acknowledgements, idempotence, retries and flushing. Leave automatic topic creation disabled for subscriptions and metadata lookups. Subscribed clients already disable incremental fetch sessions, keep retryable fetch errors and install the `pkg/fetchready.Signal` hook and context. Preserve the [buffered-record wakeup](fetch-recovery.md) for healthy peers. Keep `kadm` v1.16.1 and `kmsg` v1.11.2.
 
 ## Interactions
 

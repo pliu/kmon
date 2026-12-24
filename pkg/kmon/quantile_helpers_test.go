@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pliu/kmon/internal/stats"
+	"github.com/pliu/kmon/pkg/stats"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )

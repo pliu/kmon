@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/phuslu/log"
-	"github.com/pliu/kmon/internal/fetchready"
 	"github.com/pliu/kmon/pkg/config"
+	"github.com/pliu/kmon/pkg/fetchready"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"

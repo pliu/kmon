@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/pliu/kmon/internal/stats"
+	"github.com/pliu/kmon/pkg/stats"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
 )

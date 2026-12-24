@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/pliu/kmon/internal/fetchready"
 	"github.com/pliu/kmon/pkg/config"
+	"github.com/pliu/kmon/pkg/fetchready"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 

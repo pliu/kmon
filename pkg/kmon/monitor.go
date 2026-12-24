@@ -10,9 +10,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/phuslu/log"
-	"github.com/pliu/kmon/internal/stats"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/pliu/kmon/pkg/config"
+	"github.com/pliu/kmon/pkg/stats"
 )
 
 type Monitor struct {

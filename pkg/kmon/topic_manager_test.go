@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pliu/kmon/internal/set"
 	"github.com/pliu/kmon/pkg/config"
+	"github.com/pliu/kmon/pkg/set"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"

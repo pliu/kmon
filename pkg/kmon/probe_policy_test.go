@@ -4,9 +4,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pliu/kmon/internal/fetchready"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/pliu/kmon/pkg/config"
+	"github.com/pliu/kmon/pkg/fetchready"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
