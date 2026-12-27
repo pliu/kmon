@@ -238,6 +238,7 @@ func TestProbeOutage(t *testing.T) {
 	r := startOutage(t, defaultProbeCapacity(3), 64)
 	start := r.snapshot(t)
 	previous := start
+	admitted := r.clock.read() // The first round's probe on partition 1 is never released.
 	for block := 1; block <= 12; block++ {
 		t.Logf("checking rounds %d–%d", (block-1)*1000+1, block*1000)
 		for range 1000 {
@@ -249,12 +250,16 @@ func TestProbeOutage(t *testing.T) {
 		}
 		previous = r.checkProgress(t, previous, [3]int{1000, 0, 1000}, failures)
 		r.checkStall(t, block*1000)
+		refreshProbeAges(r.ctx, r.monitor)
+		requireProbeAges(t, 0, r.clock.read().Sub(admitted).Seconds(), 0)
 	}
 	failures := previous.counts.produce.failure[1] - start.counts.produce.failure[1]
 	require.Equal(t, 11_936, r.rejections)
 	start.causes.checkDeltas(t, previous.causes, false, failureSnapshot{1: {rejections: 11_936, expirations: 64}})
 	require.Equal(t, 12_000, failures)
 	r.recover(t, previous, 100)
+	refreshProbeAges(r.ctx, r.monitor)
+	requireProbeAges(t, 0, 0, 0)
 }
 
 func TestFiveSlotOutage(t *testing.T) {

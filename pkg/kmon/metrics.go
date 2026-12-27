@@ -3,6 +3,7 @@ package kmon
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -76,7 +77,28 @@ func (m *Monitor) startFreshness(ctx context.Context) {
 		LastSuccessfulConsumeTimestampSeconds.DeleteLabelValues(label)
 		m.measurements[p].consumeGauge = LastSuccessfulConsumeTimestampSeconds.WithLabelValues(label)
 		PartitionActive.WithLabelValues(label).Set(1)
+		oldestOutstandingProbeAge.WithLabelValues(label).Set(0)
 		freshnessOwners[label] = m
+	}
+}
+
+// Ages are computed beforehand because Monitor.mu must never be taken while
+// holding gaugesMu. A replacement can therefore start before this commit, so
+// skip every label it has claimed.
+func (m *Monitor) commitProbeAges(ctx context.Context, ages []time.Duration) {
+	labels := make([]string, len(ages))
+	for p := range ages {
+		labels[p] = m.partitionLabel(p)
+	}
+	gaugesMu.Lock()
+	defer gaugesMu.Unlock()
+	if m.gaugesRetired || ctx.Err() != nil {
+		return
+	}
+	for p, label := range labels {
+		if freshnessOwners[label] == m {
+			oldestOutstandingProbeAge.WithLabelValues(label).Set(ages[p].Seconds())
+		}
 	}
 }
 
@@ -130,6 +152,7 @@ func (m *Monitor) retireGauges() {
 		if owner == m {
 			PartitionActive.DeleteLabelValues(label)
 			LastSuccessfulConsumeTimestampSeconds.DeleteLabelValues(label)
+			oldestOutstandingProbeAge.DeleteLabelValues(label)
 			delete(freshnessOwners, label)
 		}
 	}
@@ -166,6 +189,13 @@ var (
 		prometheus.GaugeOpts{
 			Name: "kmon_last_successful_consume_timestamp_seconds",
 			Help: "Unix time in seconds of the latest eligible consume, or 0 before the first success",
+		},
+		[]string{"partition"},
+	)
+	oldestOutstandingProbeAge = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "kmon_oldest_outstanding_probe_age_seconds",
+			Help: "Seconds since admission of the oldest probe still holding producer capacity, or 0 when there is none",
 		},
 		[]string{"partition"},
 	)

@@ -53,7 +53,13 @@ type monitorClock struct {
 	now            func() time.Time
 	warmupTimer    func(time.Duration) *time.Timer
 	quantileTicker func(time.Duration) (<-chan time.Time, func())
+	ageTicker      func(time.Duration) (<-chan time.Time, func())
 	schedule       func(context.Context, time.Time, func()) (context.Context, context.CancelFunc, func() bool)
+}
+
+func startTicker(d time.Duration) (<-chan time.Time, func()) {
+	ticker := time.NewTicker(d)
+	return ticker.C, ticker.Stop
 }
 
 func scheduleDeadline(parent context.Context, deadline time.Time, notify func()) (context.Context, context.CancelFunc, func() bool) {
@@ -84,13 +90,11 @@ func newMonitorWithClients(producerClient clients.KgoClient, producerTopic strin
 		sampleFrequency: sampleFrequency,
 		isMirror:        isMirror,
 		clock: monitorClock{
-			now:         time.Now,
-			warmupTimer: time.NewTimer,
-			quantileTicker: func(d time.Duration) (<-chan time.Time, func()) {
-				ticker := time.NewTicker(d)
-				return ticker.C, ticker.Stop
-			},
-			schedule: scheduleDeadline,
+			now:            time.Now,
+			warmupTimer:    time.NewTimer,
+			quantileTicker: startTicker,
+			ageTicker:      startTicker,
+			schedule:       scheduleDeadline,
 		},
 	}
 	if !isMirror {
@@ -173,6 +177,13 @@ func (m *Monitor) Start(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+
+	// Report stalls from the first batch on, without waiting for warmup.
+	m.work.Add(1)
+	go func() {
+		defer m.work.Done()
+		m.probeAgeLoop(ctx)
+	}()
 
 	m.publishProbeBatch(ctx)
 	warmup := m.clock.warmupTimer(3 * time.Second)

@@ -64,7 +64,7 @@ Once running, kmon checks the producer topic ID, partition count and broker memb
 - After confirming absence, the manager recreates the topic with managed settings. A failed metadata request alone cannot establish absence.
 - If the ID changes while the partition count remains correct and the broker set stays the same, kmon adopts the replacement in place, preserving its records, settings and replica placement. This includes replicated layouts. A fresh process checks startup compatibility again.
 - Placement changes alone leave a running monitor in place. A confirmed wrong count or broker membership change can trigger deletion and reprovisioning once the cluster is healthy.
-- Rechecking the same state keeps the monitor UUID. When a monitor stops or the manager withdraws it after confirming a change, kmon immediately clears that monitor's latency, activity, last-consume and broker mapping gauges, including those for removed partitions. They stay absent throughout repair.
+- Rechecking the same state keeps the monitor UUID. When a monitor stops or the manager withdraws it after confirming a change, kmon immediately clears that monitor's latency, activity, last-consume, outstanding-age and broker mapping gauges, including those for removed partitions. They stay absent throughout repair.
 - A replacement starts with a fresh monitor UUID and empty latency windows. Each new monitor sends an initial batch and warms up for **three seconds** before polling, periodic sampling and quantile refreshes begin. Probes sent during warmup contribute producer results only. Their buffered records are excluded from consume counts and latency windows so the wait does not inflate Kafka latency. Defaults are 100 ms between batches and a 60-second statistics window.
 
 In **mirror mode**, configure `consumerKafkaConfig` and `consumerMonitoringTopic`. Provision and restore the destination externally and arrange for probes to be copied with keys and values intact. On a stale destination ID, kmon renews only the consumer subscription by name. The source ID, producer, monitor UUID and windows stay in place. Supply fresh copies after renewal because the consumer starts at the end.
@@ -106,14 +106,15 @@ Reassignment, adoption or a change in broker membership can move a partition. Us
 
 ### Alerting on stalled consumption
 
-Two gauges on `/metrics` stay visible when latency windows expire.
+Three gauges on `/metrics` stay visible when latency windows expire.
 
 | Gauge | Meaning |
 | --- | --- |
 | `kmon_partition_active` | 1 for each partition the running monitor expects to sample, including during warmup and outages. |
 | `kmon_last_successful_consume_timestamp_seconds` | Latest local poll time of an eligible probe in Unix seconds, or 0 until the first eligible consumption. |
+| `kmon_oldest_outstanding_probe_age_seconds` | Seconds since admission of the oldest probe still waiting for its producer callback, or 0 when none is waiting. Refreshed every second from startup, including during warmup. |
 
-Both gauges use only the `partition` label. In mirror mode, progress from any source updates the single series at `partition="0"`. Warmup records, failed probes and fetch errors never advance the timestamp. A record received before acknowledgement counts only after timely producer success and retains its original poll time.
+All three gauges use only the `partition` label. In mirror mode, progress from any source updates the single timestamp at `partition="0"`, and the age there is the maximum over all source partitions. Warmup records, failed probes and fetch errors never advance the timestamp. A record received before acknowledgement counts only after timely producer success and retains its original poll time.
 
 Use separate Prometheus alerts for stalled partitions and a missing monitor. Alert on failed scrapes separately with `up{job="kmon"} == 0` (adjust the job name to match your scrape configuration).
 
@@ -145,7 +146,36 @@ Keep the detection rule above unjoined so a broker change cannot restart its 30-
 )
 ```
 
-Stopping or withdrawing a monitor removes both freshness gauges and its broker mappings. A replacement starts with zero consume timestamps. Renewing only the mirror consumer preserves the timestamp.
+Stopping or withdrawing a monitor removes all three gauges and its broker mappings. A replacement starts with zero consume timestamps and zero ages. Renewing only the mirror consumer preserves the timestamp and the age.
+
+#### Producer stall or slow consumption
+
+The outstanding age moves **while a producer hang is happening**. Latency windows contain only completed probes, and expirations start after five seconds. The age covers probes that are queued, blocked in the client, submitted, or expired but still holding their [reservation](#how-capacity-and-recovery-work), so it keeps rising past five seconds. A locally rejected probe has no age. The gauge describes the producer side only, in both modes.
+
+This query finds a producer stall. Add `for: 10s` if you use it as an alert.
+
+```promql
+kmon_oldest_outstanding_probe_age_seconds > 1
+```
+
+This one finds slow or stopped consumption while the producer keeps up.
+
+```promql
+(time() - kmon_last_successful_consume_timestamp_seconds > 5)
+and on (job, instance, partition) (kmon_oldest_outstanding_probe_age_seconds < 1)
+```
+
+The second query also matches during warmup, when the consume timestamp is still zero. Its 5-second limit must exceed several sample periods, so raise it if you raise `sampleFrequencyMs`.
+
+| Outstanding age | Last consume | Likely cause |
+| --- | --- | --- |
+| Rising | Stale | Producer backlog: the broker, the network or the producer client |
+| Near zero | Stale | Consumption, or the mirror's copy mechanism |
+| Near zero | Recent | Healthy |
+
+An absent series means no active monitor owns the partition.
+
+#### Process metrics
 
 Three unlabelled process metrics start at zero and are available on `/metrics` even before Kafka responds. Monitor replacement preserves reconciliation history.
 
@@ -419,8 +449,10 @@ Run this **only on a dedicated Compose deployment you own**, with no other tests
    curl --fail --silent --show-error --max-time 2 "http://localhost:$METRICS_PORT/metrics"
    ```
 
-3. Map one partition's sole replica to its Compose service (`BROKER_SERVICE`) using the broker ID. **Before pausing**, install an exit and interruption trap and an independent deadline watchdog to run `docker compose unpause "$BROKER_SERVICE"` even on failure. Cap the pause at **25 seconds**. Run `docker compose pause "$BROKER_SERVICE"`, allow the five-second delivery deadline to elapse and require rising produce failures on that partition. Require two observations of continued produce and consume progress on each healthy peer during the pause. Unpause immediately on proof or failure and verify restoration.
-4. Within **30 seconds** of restoration, require rising produce and consume successes on all three partitions, the same Kafka ID and no monitor stop or additional start. Save the evidence. Send SIGINT to the owned process, verify a clean exit, then delete only its exact topic. Repeat the listing and both readiness checks above to confirm absence and cluster health.
+3. Map one partition's sole replica to its Compose service (`BROKER_SERVICE`) using the broker ID. **Before pausing**, install an exit and interruption trap and an independent deadline watchdog to run `docker compose unpause "$BROKER_SERVICE"` even on failure. Cap the pause at **25 seconds**. Run `docker compose pause "$BROKER_SERVICE"` and hold it for **at least 12 seconds**, scraping every second. Require rising produce failures on that partition once the five-second delivery deadline has elapsed, and two observations of continued produce and consume progress on each healthy peer during the pause.
+
+   On the stalled partition, `kmon_oldest_outstanding_probe_age_seconds` must exceed **1 within 3 seconds and 10 within 12 seconds** of its last acknowledged probe. Both peers must stay below 1. After 12 seconds, unpause immediately on proof. On failure, unpause at once. Verify restoration.
+4. After restoration, the stalled partition's age must drop below 1 within two refreshes of its held callbacks returning. Within **30 seconds** of restoration, require rising produce and consume successes on all three partitions, the same Kafka ID and no monitor stop or additional start. Save the evidence. Send SIGINT to the owned process, verify a clean exit, then delete only its exact topic. Repeat the listing and both readiness checks above to confirm absence and cluster health.
 
    ```sh
    docker compose exec -T kafka1 kafka-topics --bootstrap-server kafka1:9092 --delete --topic "$STALL_TOPIC"

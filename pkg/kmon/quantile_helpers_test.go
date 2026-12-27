@@ -107,30 +107,38 @@ func useQuantileClock(m *Monitor) *manualClock {
 	return clock
 }
 
-type controlledQuantileTicker struct {
+type controlledTicker struct {
 	started chan time.Duration
 	ticks   chan time.Time
 	stopped chan struct{}
 }
 
-func controlQuantileTicker(m *Monitor) *controlledQuantileTicker {
-	ticker := &controlledQuantileTicker{
+func controlTicker(source *func(time.Duration) (<-chan time.Time, func())) *controlledTicker {
+	ticker := &controlledTicker{
 		started: make(chan time.Duration, 1),
 		ticks:   make(chan time.Time),
 		stopped: make(chan struct{}),
 	}
-	m.clock.quantileTicker = func(interval time.Duration) (<-chan time.Time, func()) {
+	*source = func(interval time.Duration) (<-chan time.Time, func()) {
 		ticker.started <- interval
 		return ticker.ticks, func() { close(ticker.stopped) }
 	}
 	return ticker
 }
 
-func (ticker *controlledQuantileTicker) tick(t *testing.T, now time.Time) {
+func controlQuantileTicker(m *Monitor) *controlledTicker {
+	return controlTicker(&m.clock.quantileTicker)
+}
+
+func controlAgeTicker(m *Monitor) *controlledTicker {
+	return controlTicker(&m.clock.ageTicker)
+}
+
+func (ticker *controlledTicker) tick(t *testing.T, now time.Time) {
 	t.Helper()
 	select {
 	case ticker.ticks <- now:
 	case <-time.After(2 * time.Second):
-		require.FailNow(t, "quantile loop did not accept tick")
+		require.FailNow(t, "loop did not accept tick")
 	}
 }

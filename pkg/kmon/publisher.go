@@ -34,11 +34,12 @@ const (
 )
 
 type probeAttempt struct {
-	target   int
-	deadline time.Time
-	ctx      context.Context
-	cancel   context.CancelFunc
-	stopHook func() bool
+	target     int
+	admittedAt time.Time
+	deadline   time.Time
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopHook   func() bool
 
 	// Protected by Monitor.mu. Deciding delivery and returning capacity
 	// are separate operations on this specific attempt.
@@ -117,7 +118,8 @@ func (m *Monitor) publishProbe(ctx context.Context, partition int) {
 		return
 	}
 
-	attempt := &probeAttempt{target: partition, deadline: m.clock.now().Add(probeDeliveryBudget)}
+	now := m.clock.now()
+	attempt := &probeAttempt{target: partition, admittedAt: now, deadline: now.Add(probeDeliveryBudget)}
 	pub.pending[attempt] = struct{}{}
 	// The hook may start immediately if the parent was just cancelled.
 	// Admission and shutdown share mu, so Add always precedes Wait.
@@ -236,4 +238,48 @@ func (m *Monitor) finishProbeLocked(attempt *probeAttempt, outcome probeOutcome,
 		m.recordProduceSuccess(attempt, now)
 	}
 	attempt.held = nil
+}
+
+func (m *Monitor) probeAgeLoop(ctx context.Context) {
+	ticks, stop := m.clock.ageTicker(time.Second)
+	defer stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+			m.commitProbeAges(ctx, m.oldestProbeAges())
+		}
+	}
+}
+
+// oldestProbeAges returns the age of the oldest reservation per measurement
+// index, or nil once the monitor is stopping. It locks one partition at a time
+// so a pass over a large topic cannot hold up admission or callbacks.
+func (m *Monitor) oldestProbeAges() []time.Duration {
+	ages := make([]time.Duration, len(m.producerAckStats))
+	for p := range m.partitions {
+		age, ok := m.oldestProbeAge(p)
+		if !ok {
+			return nil
+		}
+		index := m.measurementPartition(p)
+		ages[index] = max(ages[index], age)
+	}
+	return ages
+}
+
+func (m *Monitor) oldestProbeAge(partition int) (time.Duration, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stoppedLocked() {
+		return 0, false
+	}
+	now := m.clock.now()
+	var oldest time.Duration // Starting at zero also clamps negative ages.
+	for attempt := range m.publishers[partition].pending {
+		oldest = max(oldest, now.Sub(attempt.admittedAt))
+	}
+	return oldest, true
 }

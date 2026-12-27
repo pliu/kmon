@@ -25,7 +25,7 @@ func TestQuantileLifecycle(t *testing.T) {
 	t.Run("last live writer owns each pair", testQuantileOwnership)
 }
 
-func standaloneQuantiles(t *testing.T) (*monitorHarness, *manualClock, *controlledQuantileTicker) {
+func standaloneQuantiles(t *testing.T) (*monitorHarness, *manualClock, *controlledTicker) {
 	t.Helper()
 	client := newProbeClient()
 	client.holdCallbacks()
@@ -218,7 +218,7 @@ type managedQuantiles struct {
 	m       *Monitor
 	client  *probeClient
 	clock   *manualClock
-	ticker  *controlledQuantileTicker
+	ticker  *controlledTicker
 	closing chan struct{}
 	calls   [3]int
 }
