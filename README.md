@@ -239,6 +239,40 @@ go test -race -count=20 -run '^(TestMonitorCancellation|TestProbeDeadline|TestPr
 make build
 ```
 
+### Sampling throughput
+
+This driver measures how many probes per second the real monitor can sample, using an in-memory client instead of Kafka. The `throughput` build tag keeps it out of every other test command. Build it before and after a change, and keep binaries and logs outside the checkout.
+
+```sh
+export GOTOOLCHAIN=go1.23.8 TMPDIR="$(mktemp -d)"
+
+# On the original code
+go test -c -tags throughput -o "$TMPDIR/baseline.test" ./pkg/kmon
+# On the changed code, with the same TMPDIR
+go test -c -tags throughput -o "$TMPDIR/candidate.test" ./pkg/kmon
+
+# All five cases, about one minute
+"$TMPDIR/candidate.test" -test.v -test.count=1 -test.run '^TestSamplingThroughput$'
+```
+
+Each case prints one `throughput` line. `probes_per_second` counts the probes handed to the client, and `local_rejections` those refused at capacity. `accounting=checked` means that delivered and missed batches were compared with the elapsed time. `accounting=unavailable` means that the build has no batch counters.
+
+Compare binaries on an **idle host, one process at a time**. Alternate them on the saturated case and **keep every result**, including slow ones.
+
+```sh
+for i in 1 2 3 4 5; do for b in baseline candidate; do
+  out="$("$TMPDIR/$b.test" -test.v -test.count=1 -test.run '^TestSamplingThroughput$/^600x1ms$' 2>&1)"; code=$?
+  printf '%s\n' "$out" | sed "s/^/$b exit=$code /"
+done; done | tee -a "$TMPDIR/throughput.log"
+
+# Rates from every set so far, and all output of failed runs
+grep -E 'throughput |exit=[1-9]' "$TMPDIR/throughput.log"
+```
+
+The log keeps the full output of each run, with its binary and exit status on every line. Repeating the loop adds five more pairs to the same log. Start with a new `TMPDIR` when either binary changes. The driver prints the rate before its checks, so a failed run can still show one. **Any nonzero exit invalidates the comparison.** Keep that log, find the cause and start again with a new one.
+
+The median candidate rate must be at least 98% of the median baseline rate, over all pairs in the log. If results from one binary differ by more than 2%, add pairs before deciding. Rates depend on the host, so never compare them across machines.
+
 ### Full integration suite
 
 **These tests create and delete real topics.** Use only a ready, exclusively owned three-broker `confluentinc/cp-kafka:7.8.0` cluster with reachable advertised listeners and topic creation and deletion enabled. Never use a shared listener or stop someone else's cluster.
