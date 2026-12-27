@@ -71,6 +71,13 @@ func processConfig(seed string, mirror bool) config.KMonConfig {
 
 func launch(t *testing.T, binary, path string, data []byte, port int, timeout time.Duration, args ...string) *childProcess {
 	t.Helper()
+	return launchEnv(t, nil, binary, path, data, port, timeout, args...)
+}
+
+// launchEnv adds variables to the child's environment only. Parallel tests
+// cannot change their own.
+func launchEnv(t *testing.T, env []string, binary, path string, data []byte, port int, timeout time.Duration, args ...string) *childProcess {
+	t.Helper()
 	dir := t.TempDir()
 	if path == "" {
 		path = "config.yaml"
@@ -86,6 +93,7 @@ func launch(t *testing.T, binary, path string, data []byte, port int, timeout ti
 	cmd := exec.CommandContext(ctx, binary, args...)
 	child := &childProcess{cmd: cmd, done: make(chan struct{})}
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout, cmd.Stderr = &child.log, &child.log
 	t.Cleanup(func() {
 		cancel()
@@ -257,25 +265,32 @@ func startupFailures(t *testing.T, port string) int {
 	return failures
 }
 
-func TestProcess(t *testing.T) {
+func buildBinary(t *testing.T) string {
+	t.Helper()
 	binary := filepath.Join(t.TempDir(), "kmon")
-	build := exec.Command("go", "build", "-o", binary, ".")
-	output, err := build.CombinedOutput()
+	output, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput()
 	require.NoError(t, err, "%s", output)
+	return binary
+}
 
-	checkFailure := func(t *testing.T, child *childProcess, seed *net.TCPListener) string {
-		t.Helper()
-		var exit *exec.ExitError
-		require.ErrorAs(t, child.wait(t, 3*time.Second), &exit)
-		require.Equal(t, 1, exit.ExitCode())
-		logs := child.log.String()
-		require.NotContains(t, logs, seed.Addr().String())
-		for _, msg := range []string{"Starting Prometheus", "kmon started", "reconcile topic", "Starting monitor instance"} {
-			require.NotContains(t, logs, msg)
-		}
-		require.Zero(t, seedConnections(t, seed))
-		return logs
+// checkFailure requires a startup failure without any connection to the seed.
+func checkFailure(t *testing.T, child *childProcess, seed *net.TCPListener) string {
+	t.Helper()
+	var exit *exec.ExitError
+	require.ErrorAs(t, child.wait(t, 3*time.Second), &exit)
+	require.Equal(t, 1, exit.ExitCode())
+	logs := child.log.String()
+	require.NotContains(t, logs, seed.Addr().String())
+	for _, msg := range []string{"Starting Prometheus", "kmon started", "reconcile topic", "Starting monitor instance"} {
+		require.NotContains(t, logs, msg)
 	}
+	require.Zero(t, seedConnections(t, seed))
+	return logs
+}
+
+func TestProcess(t *testing.T) {
+	binary := buildBinary(t)
+
 	checkBindFailure := func(t *testing.T, port int, cause string, topic string) {
 		t.Helper()
 		seed := listenTCP(t, "127.0.0.1:0")

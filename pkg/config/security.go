@@ -98,6 +98,12 @@ func (s *Security) SASL() (mechanism, username, password string, ok bool) {
 	return m.mechanism, m.username, m.password, m.mechanism != ""
 }
 
+// ExposesPassword reports whether connections send the password unencrypted.
+// It accepts nil, which stands for a config without security settings.
+func (s *Security) ExposesPassword() bool {
+	return s != nil && s.material.mechanism == "PLAIN" && s.material.tls == nil
+}
+
 // Format hides the material from every fmt verb. The value receiver also
 // covers a dereferenced copy.
 func (Security) Format(f fmt.State, _ rune) {

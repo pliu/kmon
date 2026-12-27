@@ -1,6 +1,7 @@
 package kmon
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/phuslu/log"
 	"github.com/pliu/kmon/pkg/clients"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
@@ -317,6 +319,79 @@ func TestServiceConfigSnapshot(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, tc.side, username)
 		require.Equal(t, tc.side+"-password", password)
+	}
+}
+
+func TestExposedPasswordWarning(t *testing.T) {
+	t.Setenv("KMON_TEST_SENTINEL", "sentinel")
+	kafka := func(mechanism string, encrypted bool) *config.KafkaConfig {
+		cfg := &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:19092"}}
+		if mechanism != "" {
+			cfg.SASL = &config.SASLConfig{Mechanism: mechanism, Username: "sentinel", Password: &config.Source{Env: "KMON_TEST_SENTINEL"}}
+		}
+		if encrypted {
+			cfg.TLS = &config.TLSConfig{}
+		}
+		return cfg
+	}
+	exposed, encrypted, scram, plaintext := kafka("PLAIN", false), kafka("PLAIN", true), kafka("SCRAM-SHA-512", false), kafka("", false)
+	loaded, err := exposed.LoadSecurity()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name               string
+		producer, consumer *config.KafkaConfig
+		want               []string
+	}{
+		{name: "PLAIN without TLS", producer: exposed, want: []string{"producerKafkaConfig"}},
+		{name: "already loaded", producer: loaded, want: []string{"producerKafkaConfig"}},
+		{name: "producer only", producer: exposed, consumer: encrypted, want: []string{"producerKafkaConfig"}},
+		{name: "consumer only", producer: encrypted, consumer: exposed, want: []string{"consumerKafkaConfig"}},
+		{name: "both sides", producer: exposed, consumer: exposed, want: []string{"producerKafkaConfig", "consumerKafkaConfig"}},
+		{name: "PLAIN with TLS", producer: encrypted, consumer: encrypted},
+		{name: "SCRAM without TLS", producer: scram, consumer: scram},
+		{name: "plaintext", producer: plaintext, consumer: plaintext},
+		{name: "ordinary plaintext", producer: plaintext},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			original := log.DefaultLogger
+			t.Cleanup(func() { log.DefaultLogger = original })
+			log.DefaultLogger = log.Logger{Writer: log.IOWriter{Writer: &output}}
+
+			k, err := NewKMonFromConfig(&config.KMonConfig{
+				ProducerKafkaConfig: tc.producer, ProducerMonitoringTopic: "source",
+				ConsumerKafkaConfig: tc.consumer, ConsumerMonitoringTopic: "destination",
+			}, context.Background())
+			require.NoError(t, err)
+			t.Cleanup(k.topicManager.admin.Close)
+			var warned []string
+			for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+				if line == "" {
+					continue
+				}
+				var entry struct{ Level, Message string }
+				require.NoError(t, json.Unmarshal([]byte(line), &entry))
+				require.Equal(t, "warn", entry.Level)
+				object, ok := strings.CutSuffix(entry.Message, " uses PLAIN without TLS and sends its password unencrypted")
+				require.True(t, ok, entry.Message)
+				warned = append(warned, object)
+			}
+			require.Equal(t, tc.want, warned)
+
+			// Neither a replacement monitor nor a renewed consumer repeats it.
+			output.Reset()
+			for range 2 {
+				m, err := k.newMonitor(k.cfg, 1)
+				require.NoError(t, err)
+				t.Cleanup(m.closeClients)
+				if m.isMirror {
+					renewed, err := m.consumerFactory()
+					require.NoError(t, err)
+					t.Cleanup(renewed.Close)
+				}
+			}
+			require.Empty(t, output.String())
+		})
 	}
 }
 

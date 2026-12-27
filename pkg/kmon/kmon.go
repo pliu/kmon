@@ -50,6 +50,10 @@ func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, erro
 		return nil, err
 	}
 
+	warnExposedPassword("producerKafkaConfig", snapshot.ProducerKafkaConfig)
+	if snapshot.ConsumerKafkaConfig != nil {
+		warnExposedPassword("consumerKafkaConfig", snapshot.ConsumerKafkaConfig)
+	}
 	samplePeriod.Set(sampleFrequency.Seconds())
 	return &KMon{
 		topicManager: topicManager,
@@ -57,6 +61,14 @@ func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, erro
 		cfg:          &snapshot,
 		rootCtx:      ctx,
 	}, nil
+}
+
+// Warn once per service rather than per client, so replacing a monitor or
+// renewing a consumer stays silent. Name only the Kafka object.
+func warnExposedPassword(object string, cfg *config.KafkaConfig) {
+	if cfg.Security().ExposesPassword() {
+		log.Warn().Msgf("%s uses PLAIN without TLS and sends its password unencrypted", object)
+	}
 }
 
 func (k *KMon) registerManagerCallbacks() {

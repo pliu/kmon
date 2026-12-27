@@ -67,7 +67,7 @@ An explicit `null` for any of these fields causes startup to fail, so it cannot 
 | `PLAINTEXT` | absent | absent | |
 | `SSL` | set | absent | Add the client pair for mutual TLS. |
 | `SASL_SSL` | set | set | Any supported mechanism, with or without a client pair. |
-| `SASL_PLAINTEXT` | absent | set | Avoid `PLAIN` here, because it sends the password unencrypted. |
+| `SASL_PLAINTEXT` | absent | set | Avoid `PLAIN` here, because it sends the password unencrypted. kmon logs one warning at startup for each Kafka object that does. |
 
 kmon does not support OAUTHBEARER, GSSAPI, AWS IAM, JKS or PKCS#12 stores or encrypted private keys. Certificate verification cannot be turned off.
 
@@ -121,6 +121,26 @@ Mirror mode, with a different authority, mutual TLS and separate credentials for
   "consumerMonitoringTopic": "source.kmon-probe"
 }
 ```
+
+#### Troubleshooting rejected connections
+
+Settings that load correctly can still be rejected by a broker, or can reject the broker's certificate. kmon then keeps running and retrying. `/healthz` stays 200 and `/ready` never leaves 503.
+
+| Rejected settings | Log | Metrics |
+| --- | --- | --- |
+| `producerKafkaConfig`, in either mode | `failed to reconcile topic - retrying in 5s` after each failed pass, with the cause | `kmon_reconciliation_failures_total` rises. `kmon_monitor_present` and `kmon_last_successful_reconciliation_timestamp_seconds` stay 0. |
+| `consumerKafkaConfig`, in mirror mode | **Nothing** | `kmon_monitor_present` is 1 and `kmon_produce_message_count` rises, but `kmon_last_successful_consume_timestamp_seconds{partition="0"}` stays 0. `kmon_reconciliation_failures_total` and `kmon_consume_message_failure_count` do not move. |
+
+**A rejected mirror consumer logs nothing**, even with `-debug`, because the Kafka client keeps retrying internally. A relay that copies no probes looks the same. Check the `tls` and `sasl` settings of `consumerKafkaConfig` and the destination broker's log first, then the relay.
+
+For a rejected producer, the logged cause narrows down the setting.
+
+| Cause in the log | Check |
+| --- | --- |
+| `x509: certificate signed by unknown authority` | `tls.ca` must contain the authority that signed the broker's certificate. |
+| `SASL_AUTHENTICATION_FAILED` | `sasl.username` and `sasl.password`. kmon drops the broker's own message, because it can quote private data. |
+| `EOF` | The broker closed the connection. Some do this instead of reporting a wrong password. The first failure can take about 30 seconds to appear. |
+| `TOPIC_AUTHORIZATION_FAILED` | The login works, but the user lacks a permission on `producerMonitoringTopic`. |
 
 ## Metrics listener and shutdown
 
@@ -362,11 +382,17 @@ golangci-lint version
 # Process startup, serving failures and graceful shutdown
 go test -count=1 -run '^(TestProcess|TestServeLifecycle|TestHealthHandlers)$' .
 go test -race -count=5 -run '^TestServeLifecycle$' .
+
+# The real binary against secured in-process brokers, about 30 seconds
+go test -count=1 -v -run '^TestSecureProcess$' .
+go test -race -count=1 -run '^TestSecureProcess$' .
+
+# Reconciliation, readiness and gauge ownership
 go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadiness|TestBrokerMapping|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
 
 # Configuration validation and client construction
 go test -count=1 ./pkg/config ./pkg/clients
-go test -count=1 -run '^(TestProducerTopic|TestMissingProducerConfig|TestProducerSeeds|TestMirrorConfig|TestTickerIntervals|TestSecurityFailures|TestServiceConfigSnapshot|TestProbeClients)$' ./pkg/kmon
+go test -count=1 -run '^(TestProducerTopic|TestMissingProducerConfig|TestProducerSeeds|TestMirrorConfig|TestTickerIntervals|TestSecurityFailures|TestExposedPasswordWarning|TestServiceConfigSnapshot|TestProbeClients)$' ./pkg/kmon
 go test -race -count=1 -run '^(TestProducerTopic|TestServiceConfigSnapshot)$' ./pkg/kmon
 
 # TLS and SASL on every connection, against in-process brokers
@@ -387,7 +413,7 @@ make unit_tests
 For acceptance, require empty formatting output and run all three vet modes, tagged lint, the unit target above, race checks and the build. The combined tags check the broker-outage driver without running it or contacting Kafka.
 
 ```sh
-gofmt -l main.go main_test.go pkg
+gofmt -l ./*.go pkg
 go vet ./...
 go vet -tags integration ./...
 go vet -tags integration,brokeroutage ./...
