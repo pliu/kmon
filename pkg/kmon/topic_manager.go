@@ -86,21 +86,15 @@ type TopicManager struct {
 }
 
 func NewTopicManagerFromConfig(cfg *config.KMonConfig) (*TopicManager, error) {
-	interval, err := checkedDuration("topicReconciliationFrequencyMin", cfg.GetTopicReconciliationFrequencyMin(), time.Minute)
+	interval, err := validateManagerConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateProducerConfig(cfg.ProducerKafkaConfig, cfg.ProducerMonitoringTopic); err != nil {
+	producer, err := loadProducer(cfg)
+	if err != nil {
 		return nil, err
 	}
-	// The manager never connects to the consumer side. While security is
-	// refused, every configured constructor refuses it on either side.
-	if cfg.ConsumerKafkaConfig != nil {
-		if err := validateKafkaSecurity("consumerKafkaConfig", cfg.ConsumerKafkaConfig); err != nil {
-			return nil, err
-		}
-	}
-	client, err := clients.GetFranzGoClient(cfg.ProducerKafkaConfig)
+	client, err := clients.GetFranzGoClient(producer)
 	if err != nil {
 		return nil, errors.New("producerKafkaConfig: invalid Kafka admin client options")
 	}

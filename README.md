@@ -20,13 +20,13 @@ For the repository's dedicated local cluster, reserve `kmon-probe` exclusively f
 ./build/kmon -config.path probe.json
 ```
 
-[test_config.json](test_config.json) shows the minimal configuration. Each Kafka object accepts only `seedBrokers`, a nonempty array of strings containing hostnames or IP addresses with optional ports.
+[test_config.json](test_config.json) shows the minimal configuration. Each Kafka object requires `seedBrokers`, a nonempty array of strings containing hostnames or IP addresses with optional ports. It also accepts the optional `tls` and `sasl` objects described under [TLS and SASL](#tls-and-sasl).
 
 | Field | Purpose and default |
 | --- | --- |
-| `producerKafkaConfig` | Required. Lists seed brokers for the source cluster. |
+| `producerKafkaConfig` | Required. Seed brokers and optional security settings for the source cluster. |
 | `producerMonitoringTopic` | Required. Names the dedicated source topic. |
-| `consumerKafkaConfig` | Enables mirror mode and lists destination seed brokers. Omit to consume from the source topic. |
+| `consumerKafkaConfig` | Enables mirror mode. Seed brokers and optional security settings for the destination cluster. Omit to consume from the source topic. |
 | `consumerMonitoringTopic` | Required in mirror mode. Ignored in ordinary mode. |
 | `sampleFrequencyMs` | Time between probe batches, default 100 milliseconds. See [sampling coverage](#sampling-coverage) for choosing a period the host can sustain. |
 | `statsWindowSeconds` | Latency statistics window, default 60 seconds. |
@@ -34,7 +34,93 @@ For the repository's dedicated local cluster, reserve `kmon-probe` exclusively f
 
 Use positive integers for timing settings. Zero or omission selects the default. An explicit `null` causes startup to fail.
 
-**Before upgrading**, check the top level and both Kafka objects for previously ignored keys. Unknown settings now abort startup before kmon contacts Kafka. Correct misspellings such as `sampleFrequencyMillis` to `sampleFrequencyMs`. The `tls` and `sasl` settings are unsupported.
+**Before upgrading**, check the top level and both Kafka objects for previously ignored keys. Unknown settings now abort startup before kmon contacts Kafka. Correct misspellings such as `sampleFrequencyMillis` to `sampleFrequencyMs`. `tls` and `sasl` belong inside a Kafka object. At the top level they are unknown settings.
+
+### TLS and SASL
+
+Add `tls`, `sasl` or both to a Kafka object to secure every connection kmon opens to that cluster. Without them kmon connects in plaintext.
+
+**Neither side inherits from the other.** `producerKafkaConfig` and `consumerKafkaConfig` are configured separately, even when both name the same cluster. If the consumer object has no `tls`, kmon connects to the destination in plaintext even when the producer uses TLS. In ordinary mode the producer object covers both production and consumption.
+
+| Field | Rule |
+| --- | --- |
+| `tls` | Its presence enables TLS 1.2 or later. `{}` trusts the system's certificate authorities and verifies each broker's own hostname. |
+| `tls.ca` | Source of a PEM bundle that **replaces** the system's authorities. It may contain only certificates. |
+| `tls.serverName` | One hostname or IP address, without a port, to verify on every broker of this cluster. Omit it to verify the host being dialed. Set it when the certificates do not match the addresses brokers advertise. |
+| `tls.certificate`, `tls.privateKey` | Sources of a PEM client certificate chain and its unencrypted key, for mutual TLS. Supply both or neither. |
+| `sasl` | Its presence enables SASL. All three fields below are required. |
+| `sasl.mechanism` | Exactly `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. |
+| `sasl.username` | The username itself, not a source. It must be nonempty and contain no NUL character. |
+| `sasl.password` | Source of the password, which must be nonempty and contain no NUL character. |
+
+A **source** says where to read a value and has exactly one field, `{"file": "<path>"}` or `{"env": "<name>"}`. Secrets cannot be written into the configuration itself.
+
+- A file must be a regular file of at most 1 MiB. Symlinks are followed. Relative paths start at the working directory, like `-config.path`.
+- An environment variable name contains only ASCII letters, digits and underscores and does not start with a digit. The variable must be set and nonempty.
+- kmon removes one trailing LF or CRLF from a password file, then checks that the rest is nonempty and contains no NUL. A file holding only a newline is rejected. So is one saved as UTF-16, which contains NUL bytes. Use UTF-8 or ASCII.
+- kmon uses a password from a variable exactly as it is, including any trailing newline.
+
+An explicit `null` for any of these fields causes startup to fail, so it cannot silently turn security off. An invalid setting or unreadable source stops startup before kmon contacts Kafka. The error names the field, never the configured value.
+
+| Kafka listener | `tls` | `sasl` | Notes |
+| --- | --- | --- | --- |
+| `PLAINTEXT` | absent | absent | |
+| `SSL` | set | absent | Add the client pair for mutual TLS. |
+| `SASL_SSL` | set | set | Any supported mechanism, with or without a client pair. |
+| `SASL_PLAINTEXT` | absent | set | Avoid `PLAIN` here, because it sends the password unencrypted. |
+
+kmon does not support OAUTHBEARER, GSSAPI, AWS IAM, JKS or PKCS#12 stores or encrypted private keys. Certificate verification cannot be turned off.
+
+**Restart kmon after rotating a password, key or certificate.** kmon reads each source once at startup and keeps using those values, including after it replaces a monitor or renews the mirror consumer. A restart keeps the topic and starts a new monitor.
+
+Ordinary mode, with SCRAM over TLS:
+
+```json
+{
+  "producerKafkaConfig": {
+    "seedBrokers": ["kafka-1.example.com:9093", "kafka-2.example.com:9093"],
+    "tls": { "ca": { "file": "/etc/kmon/source-ca.pem" } },
+    "sasl": {
+      "mechanism": "SCRAM-SHA-512",
+      "username": "kmon",
+      "password": { "env": "KMON_SOURCE_PASSWORD" }
+    }
+  },
+  "producerMonitoringTopic": "kmon-probe"
+}
+```
+
+Mirror mode, with a different authority, mutual TLS and separate credentials for the destination:
+
+```json
+{
+  "producerKafkaConfig": {
+    "seedBrokers": ["source.example.com:9093"],
+    "tls": { "ca": { "file": "/etc/kmon/source-ca.pem" } },
+    "sasl": {
+      "mechanism": "SCRAM-SHA-512",
+      "username": "kmon-source",
+      "password": { "file": "/run/secrets/source-password" }
+    }
+  },
+  "producerMonitoringTopic": "kmon-probe",
+  "consumerKafkaConfig": {
+    "seedBrokers": ["10.0.0.5:9093"],
+    "tls": {
+      "ca": { "file": "/etc/kmon/destination-ca.pem" },
+      "serverName": "destination.example.com",
+      "certificate": { "file": "/etc/kmon/client.pem" },
+      "privateKey": { "file": "/run/secrets/client-key.pem" }
+    },
+    "sasl": {
+      "mechanism": "SCRAM-SHA-256",
+      "username": "kmon-destination",
+      "password": { "env": "KMON_DESTINATION_PASSWORD" }
+    }
+  },
+  "consumerMonitoringTopic": "source.kmon-probe"
+}
+```
 
 ## Metrics listener and shutdown
 
@@ -279,9 +365,13 @@ go test -race -count=5 -run '^TestServeLifecycle$' .
 go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadiness|TestBrokerMapping|TestKMonLifecycle|TestQuantileLifecycle|TestFreshnessOwnership)$' ./pkg/kmon
 
 # Configuration validation and client construction
-go test -count=1 -run '^TestJSONConfig$' ./pkg/config
-go test -count=1 -run '^(TestProducerTopic|TestMissingProducerConfig|TestProducerSeeds|TestMirrorConfig|TestTickerIntervals|TestServiceConfigSnapshot|TestProbeClients)$' ./pkg/kmon
+go test -count=1 ./pkg/config ./pkg/clients
+go test -count=1 -run '^(TestProducerTopic|TestMissingProducerConfig|TestProducerSeeds|TestMirrorConfig|TestTickerIntervals|TestSecurityFailures|TestServiceConfigSnapshot|TestProbeClients)$' ./pkg/kmon
 go test -race -count=1 -run '^(TestProducerTopic|TestServiceConfigSnapshot)$' ./pkg/kmon
+
+# TLS and SASL on every connection, against in-process brokers
+go test -count=1 -v -run '^TestSecureConnections$' ./pkg/kmon
+go test -race -count=5 -run '^TestSecureConnections$' ./pkg/kmon
 
 # Outstanding probe age and missed sampling intervals
 go test -count=1 -run '^(TestOldestProbeAge|TestSampleSchedule)$' ./pkg/kmon

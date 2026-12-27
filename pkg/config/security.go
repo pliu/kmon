@@ -132,9 +132,14 @@ func invalidField(field, reason string) error {
 }
 
 // ValidateSecurity checks the shape of the TLS and SASL settings without
-// reading any file or variable.
+// reading any file or variable. It also rejects settings added to a loaded
+// config, because the loaded material would silently leave them out.
 func (cfg *KafkaConfig) ValidateSecurity() error {
+	const added = "it was added after the settings were loaded"
 	if t := cfg.TLS; t != nil {
+		if cfg.security != nil && cfg.security.material.tls == nil {
+			return invalidField("tls", added)
+		}
 		if t.CA != nil {
 			if err := t.CA.validate("tls.ca"); err != nil {
 				return err
@@ -153,6 +158,9 @@ func (cfg *KafkaConfig) ValidateSecurity() error {
 		}
 	}
 	if s := cfg.SASL; s != nil {
+		if cfg.security != nil && cfg.security.material.mechanism == "" {
+			return invalidField("sasl", added)
+		}
 		switch s.Mechanism {
 		case "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512":
 		case "":
@@ -212,13 +220,13 @@ func ValidHostName(host string) bool {
 // LoadSecurity validates the settings, reads each source once and returns a
 // deep copy holding the result. A loaded config is copied without reading again.
 func (cfg *KafkaConfig) LoadSecurity() (*KafkaConfig, error) {
-	if cfg.security != nil {
-		return cfg.clone(), nil
-	}
 	if err := cfg.ValidateSecurity(); err != nil {
 		return nil, err
 	}
-	loaded := cfg.clone()
+	if cfg.security != nil {
+		return cfg.Clone(), nil
+	}
+	loaded := cfg.Clone()
 	if cfg.TLS == nil && cfg.SASL == nil {
 		return loaded, nil
 	}
@@ -435,8 +443,9 @@ func clonePointer[T any](p *T) *T {
 	return &c
 }
 
-// clone copies the settings and shares the immutable loaded material.
-func (cfg *KafkaConfig) clone() *KafkaConfig {
+// Clone returns a deep copy of the settings that shares the immutable loaded
+// material. It returns nil for a nil config.
+func (cfg *KafkaConfig) Clone() *KafkaConfig {
 	c := clonePointer(cfg)
 	if c == nil {
 		return nil
@@ -456,7 +465,7 @@ func (cfg *KafkaConfig) clone() *KafkaConfig {
 // redact returns a deep copy that is safe to print. It keeps the mechanism,
 // the server name and the kind of each source.
 func (cfg *KafkaConfig) redact() *KafkaConfig {
-	c := cfg.clone()
+	c := cfg.Clone()
 	if c == nil {
 		return nil
 	}

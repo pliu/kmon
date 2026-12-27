@@ -25,46 +25,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const ordinaryExample = `{
-  "producerKafkaConfig": {
-    "seedBrokers": ["kafka-1.example.com:9093", "kafka-2.example.com:9093"],
-    "tls": { "ca": { "file": "/etc/kmon/source-ca.pem" } },
-    "sasl": {
-      "mechanism": "SCRAM-SHA-512",
-      "username": "kmon",
-      "password": { "env": "KMON_SOURCE_PASSWORD" }
-    }
-  },
-  "producerMonitoringTopic": "kmon-probe"
-}`
-
-const mirrorExample = `{
-  "producerKafkaConfig": {
-    "seedBrokers": ["source.example.com:9093"],
-    "tls": { "ca": { "file": "/etc/kmon/source-ca.pem" } },
-    "sasl": {
-      "mechanism": "SCRAM-SHA-512",
-      "username": "kmon-source",
-      "password": { "file": "/run/secrets/source-password" }
-    }
-  },
-  "producerMonitoringTopic": "kmon-probe",
-  "consumerKafkaConfig": {
-    "seedBrokers": ["10.0.0.5:9093"],
-    "tls": {
-      "ca": { "file": "/etc/kmon/destination-ca.pem" },
-      "serverName": "destination.example.com",
-      "certificate": { "file": "/etc/kmon/client.pem" },
-      "privateKey": { "file": "/run/secrets/client-key.pem" }
-    },
-    "sasl": {
-      "mechanism": "SCRAM-SHA-256",
-      "username": "kmon-destination",
-      "password": { "env": "KMON_DESTINATION_PASSWORD" }
-    }
-  },
-  "consumerMonitoringTopic": "source.kmon-probe"
-}`
+// readmeExamples returns the two secured configurations in the README, so the
+// documentation cannot drift from what kmon accepts.
+func readmeExamples(t *testing.T) (ordinary, mirror string) {
+	t.Helper()
+	readme, err := os.ReadFile("../../README.md")
+	require.NoError(t, err)
+	var examples []string
+	for _, block := range strings.Split(string(readme), "```json\n")[1:] {
+		example, _, closed := strings.Cut(block, "\n```")
+		require.True(t, closed)
+		if strings.Contains(example, `"tls"`) {
+			examples = append(examples, example)
+		}
+	}
+	require.Len(t, examples, 2)
+	return examples[0], examples[1]
+}
 
 // Every value an operator could mistake for harmless contains this word.
 const sentinel = "sentinel"
@@ -141,6 +118,7 @@ func writeFile(t *testing.T, data []byte) string {
 }
 
 func TestSecurityConfig(t *testing.T) {
+	ordinaryExample, mirrorExample := readmeExamples(t)
 	t.Run("examples", func(t *testing.T) {
 		source := &KafkaConfig{
 			SeedBrokers: []string{"kafka-1.example.com:9093", "kafka-2.example.com:9093"},

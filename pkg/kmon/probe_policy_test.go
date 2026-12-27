@@ -122,6 +122,8 @@ func TestProbeClients(t *testing.T) {
 func requireClientOptions(t *testing.T, client *kgo.Client, cfg *config.KafkaConfig, capacity int, delivery, request time.Duration, topics ...string) {
 	t.Helper()
 	require.Equal(t, cfg.SeedBrokers, client.OptValue(kgo.SeedBrokers))
+	require.Nil(t, client.OptValue(kgo.DialTLSConfig))
+	require.Empty(t, client.OptValue(kgo.SASL))
 	require.Equal(t, kgo.NewOffset().AtEnd(), client.OptValue(kgo.ConsumeResetOffset))
 	require.Equal(t, len(topics) > 0, client.OptValue(kgo.KeepRetryableFetchErrors))
 	require.Equal(t, len(topics) > 0, client.OptValue(kgo.DisableFetchSessions))

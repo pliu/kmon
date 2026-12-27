@@ -41,15 +41,16 @@ func clientOptions(cfg *config.KafkaConfig, consumeTopics []string) ([]kgo.Opt, 
 	if cfg == nil {
 		return nil, errors.New("missing Kafka configuration")
 	}
-	// Never build a plaintext client from a config that asks for security.
-	if cfg.TLS != nil || cfg.SASL != nil {
-		return nil, errors.New("tls and sasl settings are not supported yet")
+	security, err := securityOptions(cfg)
+	if err != nil {
+		return nil, err
 	}
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.SeedBrokers...),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
 	}
+	opts = append(opts, security...)
 
 	if len(consumeTopics) > 0 {
 		// Send the topic ID even when offsets are unchanged. Otherwise an

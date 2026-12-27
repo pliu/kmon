@@ -34,6 +34,17 @@ func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, erro
 	if err != nil {
 		return nil, err
 	}
+	if _, err := validateManagerConfig(&snapshot); err != nil {
+		return nil, err
+	}
+	// Read secrets only once both sides are valid. Later monitors and
+	// renewed consumers reuse them, even after a rotation.
+	if snapshot.ProducerKafkaConfig, err = loadProducer(&snapshot); err != nil {
+		return nil, err
+	}
+	if snapshot.ConsumerKafkaConfig, err = loadConsumer(&snapshot); err != nil {
+		return nil, err
+	}
 	topicManager, err := NewTopicManagerFromConfig(&snapshot)
 	if err != nil {
 		return nil, err

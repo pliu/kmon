@@ -2,14 +2,21 @@ package kmon
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/pliu/kmon/pkg/clients"
 	"github.com/pliu/kmon/pkg/config"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/sasl"
 )
 
 func TestMissingProducerConfig(t *testing.T) {
@@ -229,24 +236,54 @@ func TestMirrorConfig(t *testing.T) {
 }
 
 func TestServiceConfigSnapshot(t *testing.T) {
+	authority := newAuthority(t, "snapshot CA")
+	certificate, key := authority.issue(t, "kmon")
+	dir := t.TempDir()
+	// Name each secret after its side, so mixing them up shows.
+	secured := func(side string) *config.KafkaConfig {
+		file := func(name string, data []byte) *config.Source {
+			path := filepath.Join(dir, side+"-"+name)
+			require.NoError(t, os.WriteFile(path, data, 0o600))
+			return &config.Source{File: path}
+		}
+		return &config.KafkaConfig{
+			SeedBrokers: []string{side + ":9092"},
+			TLS: &config.TLSConfig{
+				CA: file("ca", authority.pem), ServerName: side + ".example.com",
+				Certificate: file("certificate", certificate), PrivateKey: file("key", key),
+			},
+			SASL: &config.SASLConfig{Mechanism: "SCRAM-SHA-512", Username: side, Password: file("password", []byte(side+"-password"))},
+		}
+	}
 	cfg := &config.KMonConfig{
-		ProducerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{"producer:9092"}},
-		ConsumerKafkaConfig:     &config.KafkaConfig{SeedBrokers: []string{"consumer:9092"}},
+		ProducerKafkaConfig:     secured("producer"),
+		ConsumerKafkaConfig:     secured("consumer"),
 		ProducerMonitoringTopic: "source",
 		ConsumerMonitoringTopic: "destination",
 		SampleFrequencyMs:       25,
 	}
-	before := cfg.String()
+	before, err := json.Marshal(cfg)
+	require.NoError(t, err)
 	k, err := NewKMonFromConfig(cfg, context.Background())
 	require.NoError(t, err)
 	t.Cleanup(k.topicManager.admin.Close)
 	cfg.ProducerMonitoringTopic = "changed"
 	cfg.ConsumerMonitoringTopic = ""
-	cfg.ProducerKafkaConfig.SeedBrokers[0] = ""
-	cfg.ConsumerKafkaConfig.SeedBrokers[0] = ""
+	for _, kafka := range []*config.KafkaConfig{cfg.ProducerKafkaConfig, cfg.ConsumerKafkaConfig} {
+		kafka.SeedBrokers[0] = ""
+		for _, source := range []*config.Source{kafka.TLS.CA, kafka.TLS.Certificate, kafka.TLS.PrivateKey, kafka.SASL.Password} {
+			require.NoError(t, os.Remove(source.File))
+			*source = config.Source{Env: "changed"}
+		}
+		*kafka.TLS = config.TLSConfig{ServerName: "changed"}
+		*kafka.SASL = config.SASLConfig{Mechanism: "PLAIN", Username: "changed"}
+		kafka.TLS, kafka.SASL = nil, nil
+	}
 	cfg.ConsumerKafkaConfig = nil
 	cfg.SampleFrequencyMs = -1
-	require.Equal(t, before, k.cfg.String())
+	after, err := json.Marshal(k.cfg) // String would hide the sources.
+	require.NoError(t, err)
+	require.Equal(t, string(before), string(after))
 	require.Equal(t, k.topicManager.topicName, k.cfg.ProducerMonitoringTopic)
 	m, err := NewMonitorFromConfig(k.cfg, 3)
 	require.NoError(t, err)
@@ -254,4 +291,120 @@ func TestServiceConfigSnapshot(t *testing.T) {
 	require.Equal(t, "source", m.producerTopic)
 	require.Equal(t, "destination", m.consumerTopic)
 	require.Equal(t, 25*time.Millisecond, m.sampleFrequency)
+
+	renewed, err := m.consumerFactory()
+	require.NoError(t, err)
+	t.Cleanup(renewed.Close)
+	for _, tc := range []struct {
+		side   string
+		client clients.KgoClient
+		cfg    *config.KafkaConfig
+	}{
+		{"producer", k.topicManager.admin.(kafkaTopicAdmin).Requestor.(*kgo.Client), k.cfg.ProducerKafkaConfig},
+		{"producer", m.producerClient, k.cfg.ProducerKafkaConfig},
+		{"consumer", m.consumerClient, k.cfg.ConsumerKafkaConfig},
+		{"consumer", renewed, k.cfg.ConsumerKafkaConfig},
+	} {
+		client := tc.client.(*kgo.Client)
+		settings := client.OptValue(kgo.DialTLSConfig).(*tls.Config)
+		require.Equal(t, tc.side+".example.com", settings.ServerName)
+		require.NotNil(t, settings.RootCAs)
+		require.Len(t, settings.Certificates, 1)
+		mechanisms := client.OptValue(kgo.SASL).([]sasl.Mechanism)
+		require.Len(t, mechanisms, 1)
+		require.Equal(t, "SCRAM-SHA-512", mechanisms[0].Name())
+		_, username, password, ok := tc.cfg.Security().SASL()
+		require.True(t, ok)
+		require.Equal(t, tc.side, username)
+		require.Equal(t, tc.side+"-password", password)
+	}
+}
+
+// Every constructor checks both sides before it reads a source, and reads the
+// producer's sources before the consumer's.
+func TestSecurityFailures(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "sentinel")
+	malformed := func(cfg *config.KafkaConfig) { cfg.TLS = &config.TLSConfig{ServerName: "sentinel:9093"} }
+	unreadable := func(cfg *config.KafkaConfig) {
+		cfg.SASL = &config.SASLConfig{Mechanism: "PLAIN", Username: "sentinel", Password: &config.Source{File: gone}}
+	}
+	plain := func(*config.KafkaConfig) {}
+	t.Setenv("KMON_TEST_SENTINEL", "sentinel")
+	// Load one setting, then add the other.
+	addedTLS := func(cfg *config.KafkaConfig) {
+		cfg.SASL = &config.SASLConfig{Mechanism: "PLAIN", Username: "sentinel", Password: &config.Source{Env: "KMON_TEST_SENTINEL"}}
+		loaded, err := cfg.LoadSecurity()
+		require.NoError(t, err)
+		*cfg = *loaded
+		cfg.TLS = &config.TLSConfig{}
+	}
+	addedSASL := func(cfg *config.KafkaConfig) {
+		cfg.TLS = &config.TLSConfig{}
+		loaded, err := cfg.LoadSecurity()
+		require.NoError(t, err)
+		*cfg = *loaded
+		cfg.SASL = &config.SASLConfig{Mechanism: "PLAIN", Username: "sentinel", Password: &config.Source{Env: "KMON_TEST_SENTINEL"}}
+	}
+	const (
+		badShape  = "KafkaConfig.tls.serverName is invalid"
+		badSource = "KafkaConfig.sasl.password is missing"
+		lateTLS   = "KafkaConfig.tls is invalid"
+		lateSASL  = "KafkaConfig.sasl is invalid"
+	)
+	for _, tc := range []struct {
+		name               string
+		producer, consumer func(*config.KafkaConfig)
+		change             func(*config.KMonConfig)
+		want               string
+		managerWant        string // Empty when the manager alone accepts the config.
+	}{
+		{name: "producer shape", producer: malformed, consumer: plain, want: "producer" + badShape, managerWant: "producer" + badShape},
+		{name: "consumer shape", producer: plain, consumer: malformed, want: "consumer" + badShape},
+		{name: "consumer shape first", producer: malformed, consumer: malformed, want: "consumer" + badShape, managerWant: "producer" + badShape},
+		{name: "producer source", producer: unreadable, consumer: plain, want: "producer" + badSource, managerWant: "producer" + badSource},
+		{name: "consumer source", producer: plain, consumer: unreadable, want: "consumer" + badSource},
+		{name: "producer source first", producer: unreadable, consumer: unreadable, want: "producer" + badSource, managerWant: "producer" + badSource},
+		{name: "consumer shape before any source", producer: unreadable, consumer: malformed, want: "consumer" + badShape, managerWant: "producer" + badSource},
+		{name: "producer shape before any source", producer: malformed, consumer: unreadable, want: "producer" + badShape, managerWant: "producer" + badShape},
+		{name: "producer TLS added after loading", producer: addedTLS, consumer: plain, want: "producer" + lateTLS, managerWant: "producer" + lateTLS},
+		{name: "producer SASL added after loading", producer: addedSASL, consumer: plain, want: "producer" + lateSASL, managerWant: "producer" + lateSASL},
+		{name: "consumer TLS added after loading", producer: plain, consumer: addedTLS, want: "consumer" + lateTLS},
+		{name: "consumer SASL added after loading", producer: plain, consumer: addedSASL, want: "consumer" + lateSASL},
+		{
+			name: "topics before security", producer: malformed, consumer: malformed,
+			change: func(cfg *config.KMonConfig) { cfg.ProducerMonitoringTopic, cfg.ConsumerMonitoringTopic = "", "" },
+			want:   "consumerMonitoringTopic must", managerWant: "producerMonitoringTopic must",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.KMonConfig{
+				ProducerKafkaConfig: &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:19092"}}, ProducerMonitoringTopic: "source",
+				ConsumerKafkaConfig: &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:29092"}}, ConsumerMonitoringTopic: "destination",
+			}
+			tc.producer(cfg.ProducerKafkaConfig)
+			tc.consumer(cfg.ConsumerKafkaConfig)
+			if tc.change != nil {
+				tc.change(cfg)
+			}
+			requireRejectedConfig(t, cfg, tc.want)
+			_, err := NewKMonFromConfig(cfg, context.Background())
+			require.NotContains(t, err.Error(), "sentinel")
+
+			tm, err := NewTopicManagerFromConfig(cfg)
+			if tc.managerWant == "" {
+				require.NoError(t, err)
+				t.Cleanup(tm.admin.Close)
+				return
+			}
+			require.ErrorContains(t, err, tc.managerWant)
+			require.NotContains(t, err.Error(), "sentinel")
+			require.Nil(t, tm)
+
+			// The interval is the manager's first check and needs no source.
+			cfg.ConsumerKafkaConfig = nil
+			cfg.TopicReconciliationFrequencyMin = -1
+			_, err = NewKMonFromConfig(cfg, context.Background())
+			require.ErrorContains(t, err, "topicReconciliationFrequencyMin")
+		})
+	}
 }

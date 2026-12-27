@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,12 +16,7 @@ import (
 )
 
 func cloneKafkaConfig(cfg *config.KafkaConfig) *config.KafkaConfig {
-	if cfg == nil {
-		return nil
-	}
-	snapshot := *cfg
-	snapshot.SeedBrokers = slices.Clone(cfg.SeedBrokers)
-	return &snapshot
+	return cfg.Clone()
 }
 
 // Check before multiplication, since overflow can also wrap to a positive duration.
@@ -59,8 +53,8 @@ func validateMonitorConfig(cfg *config.KMonConfig) (sampleFrequency, statsWindow
 		if err := validateKafkaSeeds(consumer.SeedBrokers); err != nil {
 			return 0, 0, fmt.Errorf("consumerKafkaConfig.%w", err)
 		}
-		if err := validateKafkaSecurity("consumerKafkaConfig", consumer); err != nil {
-			return 0, 0, err
+		if err := consumer.ValidateSecurity(); err != nil {
+			return 0, 0, fmt.Errorf("consumerKafkaConfig.%w", err)
 		}
 	}
 	return sampleFrequency, statsWindow, nil
@@ -76,22 +70,40 @@ func validateProducerConfig(cfg *config.KafkaConfig, topic string) error {
 	if err := validateTopicName("producerMonitoringTopic", topic); err != nil {
 		return err
 	}
-	return validateKafkaSecurity("producerKafkaConfig", cfg)
-}
-
-func validateKafkaSecurity(object string, cfg *config.KafkaConfig) error {
 	if err := cfg.ValidateSecurity(); err != nil {
-		return fmt.Errorf("%s.%w", object, err)
-	}
-	// Refuse valid settings until the clients apply them. Ignoring them
-	// would connect in plaintext.
-	if cfg.TLS != nil {
-		return fmt.Errorf("%s.tls is not supported yet", object)
-	}
-	if cfg.SASL != nil {
-		return fmt.Errorf("%s.sasl is not supported yet", object)
+		return fmt.Errorf("producerKafkaConfig.%w", err)
 	}
 	return nil
+}
+
+func validateManagerConfig(cfg *config.KMonConfig) (time.Duration, error) {
+	interval, err := checkedDuration("topicReconciliationFrequencyMin", cfg.GetTopicReconciliationFrequencyMin(), time.Minute)
+	if err != nil {
+		return 0, err
+	}
+	return interval, validateProducerConfig(cfg.ProducerKafkaConfig, cfg.ProducerMonitoringTopic)
+}
+
+// Load only validated configs. Both return a deep copy, and loading an
+// already loaded config reads nothing.
+func loadProducer(cfg *config.KMonConfig) (*config.KafkaConfig, error) {
+	loaded, err := cfg.ProducerKafkaConfig.LoadSecurity()
+	if err != nil {
+		return nil, fmt.Errorf("producerKafkaConfig.%w", err)
+	}
+	return loaded, nil
+}
+
+// loadConsumer returns nil in ordinary mode.
+func loadConsumer(cfg *config.KMonConfig) (*config.KafkaConfig, error) {
+	if cfg.ConsumerKafkaConfig == nil {
+		return nil, nil
+	}
+	loaded, err := cfg.ConsumerKafkaConfig.LoadSecurity()
+	if err != nil {
+		return nil, fmt.Errorf("consumerKafkaConfig.%w", err)
+	}
+	return loaded, nil
 }
 
 var errInvalidSeeds = errors.New("seedBrokers must list at least one host or IP address with optional ports from 1 to 65535")

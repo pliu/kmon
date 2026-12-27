@@ -132,13 +132,21 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 	if err := validateProducerConfig(cfg.ProducerKafkaConfig, cfg.ProducerMonitoringTopic); err != nil {
 		return nil, err
 	}
+	producerConfig, err := loadProducer(cfg)
+	if err != nil {
+		return nil, err
+	}
+	consumerConfig, err := loadConsumer(cfg)
+	if err != nil {
+		return nil, err
+	}
 	capacity := defaultProbeCapacity(partitions)
-	isMirror := cfg.ConsumerKafkaConfig != nil
+	isMirror := consumerConfig != nil
 	var consumeTopics []string
 	if !isMirror {
 		consumeTopics = []string{cfg.ProducerMonitoringTopic}
 	}
-	producerClient, err := clients.GetProbeClient(cfg.ProducerKafkaConfig, capacity, probeDeliveryBudget, consumeTopics...)
+	producerClient, err := clients.GetProbeClient(producerConfig, capacity, probeDeliveryBudget, consumeTopics...)
 	if err != nil {
 		return nil, errors.New("producerKafkaConfig: invalid Kafka probe client options")
 	}
@@ -146,7 +154,6 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 	var consumerFactory func() (clients.KgoClient, error)
 	if isMirror {
 		destination := cfg.ConsumerMonitoringTopic
-		consumerConfig := cloneKafkaConfig(cfg.ConsumerKafkaConfig)
 		consumerFactory = func() (clients.KgoClient, error) {
 			client, err := clients.GetFranzGoClient(consumerConfig, destination)
 			if err != nil {
