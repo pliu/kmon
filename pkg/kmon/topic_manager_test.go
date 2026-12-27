@@ -155,7 +155,7 @@ func TestTopicManagerCreateResponse(t *testing.T) {
 		}}
 	}
 	transportErr := errors.New("request failed")
-	detail := "invalid assignment"
+	detail := "rejected for private-user"
 	for _, tc := range []struct {
 		name       string
 		resp       *kmsg.CreateTopicsResponse
@@ -164,14 +164,17 @@ func TestTopicManagerCreateResponse(t *testing.T) {
 		wantText   string
 	}{
 		{name: "created", resp: response(0, nil)},
+		{name: "created with detail", resp: response(0, &detail)},
 		{name: "already exists", resp: response(kerr.TopicAlreadyExists.Code, nil)},
+		{name: "already exists with detail", resp: response(kerr.TopicAlreadyExists.Code, &detail)},
 		{name: "request failed", resp: response(0, nil), requestErr: transportErr, wantErr: transportErr},
 		{name: "missing response", wantText: "missing"},
 		{name: "no topics", resp: &kmsg.CreateTopicsResponse{}, wantText: "response: 0"},
 		{name: "multiple topics", resp: &kmsg.CreateTopicsResponse{Topics: make([]kmsg.CreateTopicsResponseTopic, 2)}, wantText: "response: 2"},
-		{name: "with detail", resp: response(kerr.InvalidReplicaAssignment.Code, &detail), wantErr: kerr.InvalidReplicaAssignment, wantText: detail},
+		{name: "with detail", resp: response(kerr.InvalidReplicaAssignment.Code, &detail), wantErr: kerr.InvalidReplicaAssignment, wantText: "(code 39): INVALID_REPLICA_ASSIGNMENT"},
 		{name: "without detail", resp: response(kerr.InvalidTopicException.Code, nil), wantErr: kerr.InvalidTopicException},
 		{name: "unknown code", resp: response(12345, nil), wantText: "12345"},
+		{name: "unknown code with detail", resp: response(12345, &detail), wantText: "12345"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := set.NewSet[int32]()
@@ -194,9 +197,86 @@ func TestTopicManagerCreateResponse(t *testing.T) {
 			if tc.wantText != "" {
 				require.ErrorContains(t, err, tc.wantText)
 			}
+			require.NotContains(t, err.Error(), detail)
 			require.Same(t, old, tm.previousBrokerSet)
 			require.False(t, tm.ids.unexpectedZero(kadm.TopicID{}))
 			require.False(t, tm.ids.isRetired(prior))
+		})
+	}
+}
+
+func TestCreateRejectionRedaction(t *testing.T) {
+	const sentinel = "private-user"
+	s := newTopicScript()
+	check := trackReconciliation(t, s.tm)
+	s.see(namedRead(kadm.TopicDetail{Topic: identityTopic, Err: kerr.UnknownTopicOrPartition}), 5)
+	s.reply = func(kmsg.Request) (kmsg.Response, error) {
+		resp := createReply(kerr.TopicAuthorizationFailed.Code)
+		detail := "principal User:" + sentinel + " may not create topics"
+		resp.Topics[0].ErrorMessage = &detail
+		return resp, nil
+	}
+
+	err := s.pass(t, context.Background())
+	require.ErrorIs(t, err, kerr.TopicAuthorizationFailed)
+	require.ErrorContains(t, err, identityTopic)
+	require.ErrorContains(t, err, "(code 29): TOPIC_AUTHORIZATION_FAILED")
+	require.NotContains(t, err.Error(), sentinel)
+	require.Equal(t, []string{"withdraw", "create"}, s.events)
+	check(0, 1, 0)
+}
+
+func TestAuthenticationErrorRedaction(t *testing.T) {
+	const sentinel = "private-user"
+	ctx := context.Background()
+	expired, stop := context.WithDeadline(ctx, time.Time{})
+	defer stop()
+	for _, pass := range []struct {
+		name   string
+		ctxErr error
+	}{
+		{name: "in time"},
+		{name: "timed out", ctxErr: expired.Err()},
+	} {
+		t.Run(pass.name, func(t *testing.T) {
+			for _, want := range []*kerr.Error{
+				kerr.SaslAuthenticationFailed, kerr.UnsupportedSaslMechanism, kerr.IllegalSaslState,
+			} {
+				// franz-go appends the broker's message in this form.
+				reply := fmt.Errorf("%w: rejected %s", want, sentinel)
+				for _, tc := range []struct {
+					name string
+					err  error
+				}{
+					{"direct", reply},
+					{"wrapped", fmt.Errorf("list brokers for %s: %w", sentinel, fmt.Errorf("unable to dial: %w", reply))},
+					{"joined", errors.Join(errors.New(sentinel), reply)},
+				} {
+					t.Run(want.Message+" "+tc.name, func(t *testing.T) {
+						tm := newTopicScript().tm
+						check := trackReconciliation(t, tm)
+						err := tm.finishReconciliation(ctx, tc.err, pass.ctxErr)
+						require.ErrorIs(t, err, want)
+						require.ErrorContains(t, err, identityTopic)
+						require.ErrorContains(t, err, want.Message)
+						require.NotContains(t, err.Error(), sentinel)
+						require.Equal(t, pass.ctxErr != nil, errors.Is(err, context.DeadlineExceeded))
+						check(0, 1, 0)
+					})
+				}
+			}
+
+			t.Run("other errors keep their text", func(t *testing.T) {
+				cause := fmt.Errorf("dial broker.example:9093: %w", kerr.RequestTimedOut)
+				want := fmt.Sprintf("reconcile topic %q: %s", identityTopic, cause)
+				if pass.ctxErr != nil {
+					want += ": " + pass.ctxErr.Error()
+				}
+				err := newTopicScript().tm.finishReconciliation(ctx, cause, pass.ctxErr)
+				require.EqualError(t, err, want)
+				require.ErrorIs(t, err, cause)
+				require.ErrorIs(t, err, kerr.RequestTimedOut)
+			})
 		})
 	}
 }

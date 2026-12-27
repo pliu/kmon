@@ -180,7 +180,7 @@ An absent series means no active monitor owns the partition.
 Three unlabelled process metrics start at zero and are available on `/metrics` even before Kafka responds. Monitor replacement preserves reconciliation history.
 
 - `kmon_monitor_present` is 1 while a monitor is installed, including warmup and stalls. It is 0 before installation, during repair after withdrawal and on stop.
-- `increase(kmon_reconciliation_failures_total[5m])` shows failed reconciliation passes over the last five minutes. Each failed pass counts once, regardless of retries within it. A check can fail while the current monitor keeps sampling.
+- `increase(kmon_reconciliation_failures_total[5m])` shows failed reconciliation passes over the last five minutes. Each failed pass counts once, regardless of retries within it. A check can fail while the current monitor keeps sampling. When Kafka rejects a topic create, kmon logs the Kafka error code only, so look in the broker's log for details.
 - `kmon_last_successful_reconciliation_timestamp_seconds` is the Unix time of the last successful check. Zero means reconciliation has never succeeded. Scheduled checks are normally an hour apart. Successful checks update the timestamp even when nothing changes or a broker is offline.
 
 #### Sampling coverage
