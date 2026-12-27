@@ -22,7 +22,13 @@ type KMonConfig struct {
 }
 
 type KafkaConfig struct {
-	SeedBrokers []string `json:"seedBrokers" validate:"required,min=1,dive,min=1"`
+	SeedBrokers []string    `json:"seedBrokers" validate:"required,min=1,dive,min=1"`
+	TLS         *TLSConfig  `json:"tls,omitempty"`
+	SASL        *SASLConfig `json:"sasl,omitempty"`
+
+	// Set only by LoadSecurity. Keep this behind a pointer, because fmt does
+	// not call Format on nested unexported values.
+	security *Security
 }
 
 func (cfg *KMonConfig) GetSampleFrequencyMs() int {
@@ -39,8 +45,14 @@ func (cfg *KMonConfig) GetStatsWindowSeconds() int {
 	return 60
 }
 
+// String returns the configuration as JSON with its security values redacted.
 func (cfg *KMonConfig) String() string {
-	data, _ := json.Marshal(cfg)
+	safe := clonePointer(cfg)
+	if safe != nil {
+		safe.ProducerKafkaConfig = cfg.ProducerKafkaConfig.redact()
+		safe.ConsumerKafkaConfig = cfg.ConsumerKafkaConfig.redact()
+	}
+	data, _ := json.Marshal(safe)
 	return string(data)
 }
 
@@ -82,10 +94,17 @@ func GetKMonConfigFromBytes(data *[]byte) (*KMonConfig, error) {
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return nil, errors.New(jsonRequirement + ": unexpected trailing input")
 	}
+	if err := rejectNullSecurity(json.NewDecoder(bytes.NewReader(*data)), "", configShape); err != nil {
+		return nil, err
+	}
 	cfg.SampleFrequencyMs = int(cfg.Frequency)
 	cfg.StatsWindowSeconds = int(cfg.Window)
 	cfg.TopicReconciliationFrequencyMin = int(cfg.Reconciliation)
 	return &cfg.KMonConfig, nil
+}
+
+func typeError(field, expected string) error {
+	return fmt.Errorf("%s: %s expected %s", jsonRequirement, field, expected)
 }
 
 // Decoder messages can include input characters and entire numeric values.
@@ -106,7 +125,7 @@ func configDecodeError(err error) error {
 		case reflect.Slice:
 			expected = "array of strings"
 		}
-		return fmt.Errorf("%s: %s expected %s", jsonRequirement, e.Field, expected)
+		return typeError(e.Field, expected)
 	}
 	if err == io.ErrUnexpectedEOF {
 		return errors.New(jsonRequirement + ": incomplete JSON")

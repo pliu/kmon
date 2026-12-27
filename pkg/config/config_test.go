@@ -99,8 +99,8 @@ func TestJSONConfig(t *testing.T) {
 		{"typo", `{"sampleFrequencyMillis":"private"}`, `unknown field "sampleFrequencyMillis"`},
 		{"TLS", `{"tls":"private"}`, `unknown field "tls"`},
 		{"SASL", `{"sasl":{"password":"private"}}`, `unknown field "sasl"`},
-		{"producer", `{"producerKafkaConfig":{"sasl":"private"}}`, `unknown field "sasl"`},
-		{"consumer", `{"consumerKafkaConfig":{"tls":"private"}}`, `unknown field "tls"`},
+		{"producer", `{"producerKafkaConfig":{"sasl":"private"}}`, "producerKafkaConfig.sasl expected object"},
+		{"consumer", `{"consumerKafkaConfig":{"tls":"private"}}`, "consumerKafkaConfig.tls expected object"},
 		{"quoted name", `{"bad\"\nkey":"private"}`, `unknown field "bad\"\nkey"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

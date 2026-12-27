@@ -41,6 +41,10 @@ func clientOptions(cfg *config.KafkaConfig, consumeTopics []string) ([]kgo.Opt, 
 	if cfg == nil {
 		return nil, errors.New("missing Kafka configuration")
 	}
+	// Never build a plaintext client from a config that asks for security.
+	if cfg.TLS != nil || cfg.SASL != nil {
+		return nil, errors.New("tls and sasl settings are not supported yet")
+	}
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.SeedBrokers...),
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),

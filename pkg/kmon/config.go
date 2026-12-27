@@ -59,6 +59,9 @@ func validateMonitorConfig(cfg *config.KMonConfig) (sampleFrequency, statsWindow
 		if err := validateKafkaSeeds(consumer.SeedBrokers); err != nil {
 			return 0, 0, fmt.Errorf("consumerKafkaConfig.%w", err)
 		}
+		if err := validateKafkaSecurity("consumerKafkaConfig", consumer); err != nil {
+			return 0, 0, err
+		}
 	}
 	return sampleFrequency, statsWindow, nil
 }
@@ -70,7 +73,25 @@ func validateProducerConfig(cfg *config.KafkaConfig, topic string) error {
 	if err := validateKafkaSeeds(cfg.SeedBrokers); err != nil {
 		return fmt.Errorf("producerKafkaConfig.%w", err)
 	}
-	return validateTopicName("producerMonitoringTopic", topic)
+	if err := validateTopicName("producerMonitoringTopic", topic); err != nil {
+		return err
+	}
+	return validateKafkaSecurity("producerKafkaConfig", cfg)
+}
+
+func validateKafkaSecurity(object string, cfg *config.KafkaConfig) error {
+	if err := cfg.ValidateSecurity(); err != nil {
+		return fmt.Errorf("%s.%w", object, err)
+	}
+	// Refuse valid settings until the clients apply them. Ignoring them
+	// would connect in plaintext.
+	if cfg.TLS != nil {
+		return fmt.Errorf("%s.tls is not supported yet", object)
+	}
+	if cfg.SASL != nil {
+		return fmt.Errorf("%s.sasl is not supported yet", object)
+	}
+	return nil
 }
 
 var errInvalidSeeds = errors.New("seedBrokers must list at least one host or IP address with optional ports from 1 to 65535")
@@ -88,9 +109,6 @@ func validateKafkaSeeds(seeds []string) error {
 	}
 	return nil
 }
-
-// Allow underscores in local broker names, including Compose service names.
-var brokerLabel = regexp.MustCompile(`^[a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?$`)
 
 func validKafkaSeed(seed string) bool {
 	if seed == "" || strings.ContainsAny(seed, " \t\r\n/?#@,") {
@@ -120,14 +138,5 @@ func validKafkaSeed(seed string) bool {
 			return err == nil
 		}
 	}
-	host = strings.TrimSuffix(host, ".")
-	if len(host) > 253 {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if !brokerLabel.MatchString(label) {
-			return false
-		}
-	}
-	return true
+	return config.ValidHostName(host)
 }
