@@ -28,7 +28,7 @@ For the repository's dedicated local cluster, reserve `kmon-probe` exclusively f
 | `producerMonitoringTopic` | Required. Names the dedicated source topic. |
 | `consumerKafkaConfig` | Enables mirror mode and lists destination seed brokers. Omit to consume from the source topic. |
 | `consumerMonitoringTopic` | Required in mirror mode. Ignored in ordinary mode. |
-| `sampleFrequencyMs` | Time between probe batches, default 100 milliseconds. |
+| `sampleFrequencyMs` | Time between probe batches, default 100 milliseconds. See [sampling coverage](#sampling-coverage) for choosing a period the host can sustain. |
 | `statsWindowSeconds` | Latency statistics window, default 60 seconds. |
 | `topicReconciliationFrequencyMin` | Time between scheduled topic checks, default 60 minutes. |
 
@@ -183,6 +183,42 @@ Three unlabelled process metrics start at zero and are available on `/metrics` e
 - `increase(kmon_reconciliation_failures_total[5m])` shows failed reconciliation passes over the last five minutes. Each failed pass counts once, regardless of retries within it. A check can fail while the current monitor keeps sampling.
 - `kmon_last_successful_reconciliation_timestamp_seconds` is the Unix time of the last successful check. Zero means reconciliation has never succeeded. Scheduled checks are normally an hour apart. Successful checks update the timestamp even when nothing changes or a broker is offline.
 
+#### Sampling coverage
+
+Three more unlabelled metrics show whether the kmon host keeps up with `sampleFrequencyMs`. They are available from the first scrape, and both counters continue across monitor replacement.
+
+| Metric | Meaning |
+| --- | --- |
+| `kmon_sample_period_seconds` | Configured time between batches, 0.1 by default. |
+| `kmon_sample_batches_total` | Scheduled batches delivered. |
+| `kmon_missed_sample_batches_total` | Batch intervals the local sampler skipped. |
+
+These count **batches, not probes**. A batch is one sampling tick and attempts one probe on every partition. It counts as delivered once each of those probes has been admitted or rejected locally, whatever happens to them later. In ordinary mode, multiply batches by the number of active partitions to get attempted probes. The unscheduled initial batch, warmup, repair and shutdown count as neither delivered nor missed.
+
+The achieved rate in batches per second, to compare with `1 / kmon_sample_period_seconds`:
+
+```promql
+rate(kmon_sample_batches_total[5m])
+```
+
+The achieved fraction of the requested rate:
+
+```promql
+rate(kmon_sample_batches_total[5m]) * kmon_sample_period_seconds
+```
+
+The missed fraction, lost to a slow local sampler:
+
+```promql
+rate(kmon_missed_sample_batches_total[5m]) * kmon_sample_period_seconds
+```
+
+The two fractions add up to about 1 over a stable interval. Warmup, repair and restarts lower the achieved fraction without raising the missed fraction.
+
+**Raise `sampleFrequencyMs` when the missed fraction stays above 0.01.** Probes skipped during local overload never reach the latency windows, so latency looks better than it is.
+
+Missed batches never count as Kafka failures, because no probe was attempted, and kmon does not replay them. A full partition is different: its batch is delivered and the rejected probe counts as a `local_rejection`. A paused kmon process shows up as missed batches. Suspending the whole host may not, because kmon's clock can stop with it.
+
 ### Liveness and readiness
 
 Use **only `/healthz` for restarts**. Keep scraping `/metrics` during outages. All three endpoints share the metrics listener and read local state without making Kafka requests.
@@ -246,6 +282,10 @@ go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadines
 go test -count=1 -run '^TestJSONConfig$' ./pkg/config
 go test -count=1 -run '^(TestProducerTopic|TestMissingProducerConfig|TestProducerSeeds|TestMirrorConfig|TestTickerIntervals|TestServiceConfigSnapshot|TestProbeClients)$' ./pkg/kmon
 go test -race -count=1 -run '^(TestProducerTopic|TestServiceConfigSnapshot)$' ./pkg/kmon
+
+# Outstanding probe age and missed sampling intervals
+go test -count=1 -run '^(TestOldestProbeAge|TestSampleSchedule)$' ./pkg/kmon
+go test -race -count=20 -run '^(TestOldestProbeAge|TestSampleSchedule)$' ./pkg/kmon
 
 # Sustained outage and five-slot recovery regressions (no Kafka required)
 go test -count=1 -v -run '^(TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon

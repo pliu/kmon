@@ -54,6 +54,7 @@ type monitorClock struct {
 	warmupTimer    func(time.Duration) *time.Timer
 	quantileTicker func(time.Duration) (<-chan time.Time, func())
 	ageTicker      func(time.Duration) (<-chan time.Time, func())
+	sampleTicker   func(time.Duration) (<-chan time.Time, func())
 	schedule       func(context.Context, time.Time, func()) (context.Context, context.CancelFunc, func() bool)
 }
 
@@ -94,6 +95,7 @@ func newMonitorWithClients(producerClient clients.KgoClient, producerTopic strin
 			warmupTimer:    time.NewTimer,
 			quantileTicker: startTicker,
 			ageTicker:      startTicker,
+			sampleTicker:   startTicker,
 			schedule:       scheduleDeadline,
 		},
 	}
@@ -210,15 +212,25 @@ func (m *Monitor) Start(ctx context.Context) {
 		m.updateQuantilesLoop(ctx)
 	}()
 
-	ticker := time.NewTicker(m.sampleFrequency)
-	defer ticker.Stop()
+	ticks, stopTicks := m.clock.sampleTicker(m.sampleFrequency)
+	defer stopTicks()
+	schedule := sampleSchedule{period: m.sampleFrequency}
 	for {
 		select {
 		case <-ctx.Done():
 			log.Info().Msgf("Stopping monitor instance %s", m.instanceUUID)
 			return
-		case <-ticker.C:
+		case tick := <-ticks:
+			if ctx.Err() != nil {
+				continue
+			}
+			if missed := schedule.observe(tick); missed > 0 {
+				missedSampleBatches.Add(float64(missed))
+			}
 			m.publishProbeBatch(ctx)
+			if ctx.Err() == nil {
+				sampleBatches.Inc()
+			}
 		}
 	}
 }

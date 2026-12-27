@@ -30,7 +30,8 @@ func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, erro
 	snapshot.ConsumerKafkaConfig = cloneKafkaConfig(cfg.ConsumerKafkaConfig)
 
 	// Reject local monitor errors before the manager can replace a topic.
-	if _, _, err := validateMonitorConfig(&snapshot); err != nil {
+	sampleFrequency, _, err := validateMonitorConfig(&snapshot)
+	if err != nil {
 		return nil, err
 	}
 	topicManager, err := NewTopicManagerFromConfig(&snapshot)
@@ -38,6 +39,7 @@ func NewKMonFromConfig(cfg *config.KMonConfig, ctx context.Context) (*KMon, erro
 		return nil, err
 	}
 
+	samplePeriod.Set(sampleFrequency.Seconds())
 	return &KMon{
 		topicManager: topicManager,
 		newMonitor:   NewMonitorFromConfig,

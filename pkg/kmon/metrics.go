@@ -178,6 +178,18 @@ var (
 		Name: "kmon_last_successful_reconciliation_timestamp_seconds",
 		Help: "Unix time in seconds of the last successful topic reconciliation, or 0 before the first success",
 	})
+	samplePeriod = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "kmon_sample_period_seconds",
+		Help: "Configured time in seconds between probe batches",
+	})
+	sampleBatches = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kmon_sample_batches_total",
+		Help: "Total number of scheduled probe batches that finished admission on every partition",
+	})
+	missedSampleBatches = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kmon_missed_sample_batches_total",
+		Help: "Total number of batch intervals the local sampler skipped without attempting any probe",
+	})
 	PartitionActive = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kmon_partition_active",

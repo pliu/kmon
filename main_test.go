@@ -250,6 +250,9 @@ func startupFailures(t *testing.T, port string) int {
 		"kmon_monitor_present 0",
 		"kmon_last_successful_reconciliation_timestamp_seconds 0",
 		"kmon_reconciliation_failures_total " + strconv.Itoa(failures),
+		"kmon_sample_period_seconds 0.1",
+		"kmon_sample_batches_total 0",
+		"kmon_missed_sample_batches_total 0",
 	}, samples)
 	return failures
 }
