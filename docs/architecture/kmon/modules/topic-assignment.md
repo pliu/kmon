@@ -2,18 +2,18 @@
 
 ## Responsibility
 
-Give each partition the same sole replica whenever kmon creates a producer topic from the same set of broker IDs. Make the decision locally in `TopicManager.generatePartitionAssignment`. This is the one place where an unordered set becomes an ordered list of physical targets. Item 1 also verifies whether an existing topic is suitable on startup. Item 6 publishes the observed assignment for ordinary monitors.
+Give each partition the same sole replica whenever kmon creates a producer topic from the same set of broker IDs. Make the decision locally in `TopicManager.generatePartitionAssignment`. This is the one place where an unordered set becomes an ordered list of physical targets. The manager also verifies whether an existing topic is suitable on startup and publishes the observed assignment for ordinary monitors.
 
 ## Interface
 
-Keep the private creation interfaces in `pkg/kmon/topic_manager.go` and extend `topicAdmin` only for the [startup settings read](kafka.md#startup-configuration-read).
+Keep the private creation interfaces in `pkg/kmon/topic_manager.go`. `topicAdmin` also covers the [startup settings read](kafka.md#startup-configuration-read).
 
 | Operation | Contract |
 | --- | --- |
 | `getAllBrokers` in `topic_metadata.go` | Discover a set of distinct `int32` IDs from the live broker list and usable topic replicas, including replicas absent from the live list. Carry separate live membership, degradation and the validated managed layout alongside the existing discovery flags. |
 | `generatePartitionAssignment(brokerIDs *set.Set[int32])` | Return `[]kmsg.CreateTopicsRequestTopicReplicaAssignment` ordered by partition. The input is the non-nil set selected for this create. There is no error return or retained ordering state. |
 | `createTopic(ctx, brokerIDs) error` | Use the generated slice as the single requested topic's `ReplicaAssignment`. Send the request through `tm.admin` and pass the original set to `handleCreateResponse`. |
-| `installTopic` in `topic_reconciliation.go` | Use the confirmed visible ID and partition count, remember the accepted set and clear pending repair. The completion callback still receives only the count. Item 6 sends confirmed placement separately, also when a full pass keeps the monitor. |
+| `installTopic` in `topic_reconciliation.go` | Use the confirmed visible ID and partition count, remember the accepted set and clear pending repair. The completion callback still receives only the count. Confirmed placement is sent separately, also when a full pass keeps the monitor. |
 
 ## Interactions
 

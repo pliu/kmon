@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Verify restart safety, process behavior, local health reporting, configuration, failure causes and broker attribution. Retain repeatable partition assignments, adoption of externally placed topics, freshness during stalls, latency expiry and ownership across monitor handoffs. A broker set comparison alone would miss a change of order.
+Verify restart safety, process behavior, local health reporting, configuration, failure causes, broker attribution, outstanding probe age, sampling coverage and connection security. Retain repeatable partition assignments, adoption of externally placed topics, freshness during stalls, latency expiry and ownership across monitor handoffs. A broker set comparison alone would miss a change of order.
 
 ## Interface
 
@@ -10,9 +10,11 @@ Write package-local tests in `main`, `config` and `kmon` using `testify/require`
 
 | Test surface | Evidence |
 | --- | --- |
-| Root `main_test.go` | Real CLI processes and listener failures. Test the actual HTTP mux and graceful shutdown budget. |
+| Root `main_test.go` | Real CLI processes and listener failures. Test the actual HTTP mux, graceful shutdown budget and `TestSecureProcess`. |
 | `pkg/config/config_test.go`, `pkg/kmon/config_test.go` | Strict decoding, field safety, configured constructors, seed, topic and duration validation. |
 | `TestReconciliationMetrics`, `TestMonitoringReadiness`, `TestBrokerMapping` | Use existing manager scripts, real lifecycle callbacks, synchronized clients, default registry gathers and controlled time in `pkg/kmon`. |
+| `TestOldestProbeAge`, `TestSampleSchedule` | [Deterministic age and schedule cases](monitor-tests.md#outstanding-probe-age). |
+| `TestSecurityConfig`, `TestSecureConnections` | [Settings and real encrypted connections](#connection-security-checks). |
 | `outage_test.go`, publisher and deadline tests | [Exact cause and total deltas](monitor-tests.md#failure-breakdown) with the original independent reservation and sample observations. |
 | `topic_manager_test.go`, `TestPartitionAssignment` | Fresh `set.Set[int32]` inputs, the actual generator and captured `createTopic` requests across calls and manager instances. |
 | `topic_script_test.go`, `requireManagedCreate` | Exact assignment order and unchanged managed request fields for every caller. |
@@ -47,17 +49,55 @@ Write package-local tests in `main`, `config` and `kmon` using `testify/require`
 
 ### Process and configuration
 
-**Item 2.** Add `TestProcess` in the root package. Build the actual executable once into `t.TempDir()` with the selected Go toolchain and use temporary JSON files, isolated child working directories, synchronized log capture, a bounded child context, cleanup, signal and `Wait`. Never use a developer's configured Kafka cluster. Use an owned loopback TCP listener as a seed that counts connections and withholds replies. For this test the timeout is a failure guard. Inspect process state with channels and bounded polling. Register cleanup for all sockets before spawning. Collect worker errors for the test goroutine.
+**Listener.** `TestProcess` in the root package builds and runs the real binary. Build the actual executable once into `t.TempDir()` with the selected Go toolchain and use temporary JSON files, isolated child working directories, synchronized log capture, a bounded child context, cleanup, signal and `Wait`. Never use a developer's configured Kafka cluster. Use an owned loopback TCP listener as a seed that counts connections and withholds replies. For this test the timeout is a failure guard. Inspect process state with channels and bounded polling. Register cleanup for all sockets before spawning. Collect worker errors for the test goroutine.
 
 * Hold a real wildcard port open through the entire collision attempt. Require prompt nonzero termination, the address and bind cause, no success, reconciliation or monitor launch message and **zero seed connections**. Do not treat a scrape of the incumbent as evidence. In a runner test inject a counted service factory to prove no construction or launch precedes a failing bind.
 * Start on a free port using port zero and the actual address in the child's log, connecting through loopback. Bound HTTP requests and poll startup until success. Verify the child's own `/metrics` and a blocked seed connection. Send SIGTERM while the request to Kafka is outstanding. Require successful graceful shutdown, child reaped and listener released. Also cover SIGINT. Allow only harness overhead beyond the five-second budget.
 * In `TestServeLifecycle`, exercise the real supervisor with a listener whose Accept can fail permanently after the first successful request. Observe cancellation of a running monitor substitute, a returned error and the nonzero exit mapping. Run that injected failure via a helper subprocess using the same outer error-to-exit path. Race signal and serve failure. Exercise clean `ErrServerClosed`, a pre-serve constructor failure and timeout. Hold an HTTP handler behind a barrier, observe the shutdown deadline approximately five seconds from initiation on an independent live context, release the handler inside the budget and require the response to finish. Inject expiry for the failure branch. No five-second sleep is necessary.
 
-**Item 3.** On the free-port child verify all three unlabelled process series are present and zero before any seed response, with no partition children, health 200, readiness 503 and root 404. Repeat against an unreachable loopback seed and check service survival through an actual failed pass and retry. Bound the latter observation by the one-minute pass budget, five-second retry and a small harness margin. Simulate repeated failures deterministically below. Never substitute shortened production timeouts.
+**Health and status.** On the free-port child verify the three unlabelled reconciliation series are present and zero before any seed response, along with zero for both sample batch counters and 0.1 for the default `kmon_sample_period_seconds`, with no partition children, health 200, readiness 503 and root 404. Repeat against an unreachable loopback seed and check service survival through an actual failed pass and retry. Bound the latter observation by the one-minute pass budget, five-second retry and a small harness margin. Simulate repeated failures deterministically below. Never substitute shortened production timeouts.
 
-**Item 4.** Extend process cases for malformed YAML, unknown keys, trailing input, invalid source topic, a missing file, default `config.yaml` containing JSON, explicit `-config.path` and flag help. Include valid ordinary and mirror examples. With debug on and off require nonzero exit on invalid input, the appropriate field or JSON diagnostic, no successful start, no Kafka connection and no sentinel value in either output stream. Check that valid startup also omits the config dump.
+**Strict configuration.** Cover process cases for malformed YAML, unknown keys, trailing input, invalid source topic, a missing file, default `config.yaml` containing JSON, explicit `-config.path` and flag help. Include valid ordinary and mirror examples. With debug on and off require nonzero exit on invalid input, the appropriate field or JSON diagnostic, no successful start, no Kafka connection and no sentinel value in either output stream. Check that valid startup also omits the config dump.
 
-In `TestJSONConfig` exercise one-object framing, whitespace, empty input, nonobject and null, malformed input, extra value or garbage, overflow, invalid field types, top-level `sampleFrequencyMillis`, `tls` and `sasl` plus nested unknowns in both Kafka objects. Verify known JSON tags and existing examples. In `TestProducerTopic` run missing, empty, dot, double dot, whitespace, slash, non-ASCII, 250-character, valid punctuation and 249-character names through all three configured constructors in ordinary and mirror modes. Use valid seeds to isolate failures and close every successful construction. Preserve `TestMissingProducerConfig` decoding an empty object, `TestProducerSeeds`, `TestMirrorConfig`, `TestTickerIntervals` (including overflow and all defaults), injected duration panics and `TestServiceConfigSnapshot`.
+In `TestJSONConfig` exercise one-object framing, whitespace, empty input, nonobject and null, malformed input, extra value or garbage, overflow, invalid field types, top-level `sampleFrequencyMillis`, `tls` and `sasl` plus nested unknowns in both Kafka objects. A string at `producerKafkaConfig.sasl` or `consumerKafkaConfig.tls` is now a type error that names the field, so update those two existing expectations. Verify known JSON tags and existing examples. In `TestProducerTopic` run missing, empty, dot, double dot, whitespace, slash, non-ASCII, 250-character, valid punctuation and 249-character names through all three configured constructors in ordinary and mirror modes. Use valid seeds to isolate failures and close every successful construction. Preserve `TestMissingProducerConfig` decoding an empty object, `TestProducerSeeds`, `TestMirrorConfig`, `TestTickerIntervals` (including overflow and all defaults), injected duration panics and `TestServiceConfigSnapshot`.
+
+### Connection security checks
+
+Item 3 needs no Docker for its automated checks. Run [`kfake`](../overview.md#decisions-and-assumptions) in the test process with a TLS listener and SASL enabled. Generate a CA, server certificate and client pair per test with `crypto/x509`. This revision of `kfake` rejects explicit replica assignments, so use one broker and create the topic beforehand with one partition, one replica and the [managed settings](topic-assignment.md#startup-compatibility). kmon then adopts it without a write.
+
+**Settings.** `TestSecurityConfig` in `pkg/config` covers every rule in [validation and loading](connection-security.md#validation-and-loading) on both sides.
+
+* Decode both README examples and the existing plaintext examples. Require plaintext `String()` output to be unchanged.
+* Reject unknown keys inside `tls`, `sasl` and a source, inline secrets, an unknown or lowercase mechanism, missing fields, both or neither source field, half a client pair and a mismatched pair.
+* Reject `null` at each security field, including one hidden behind a duplicate or differently cased key.
+* Cover a missing, unreadable, oversized, empty and irregular file, an unset variable, one and two trailing newlines, a symlink and a malformed CA bundle.
+* Put a sentinel in the username, password, path, variable name and PEM text. It must be absent from every error, from `String()` and from `%v`, `%+v` and `%#v` of the loaded config.
+
+**Connections.** `TestSecureConnections` in `pkg/kmon` runs a source cluster requiring SCRAM-SHA-512 and a client certificate, and a destination with another CA and SCRAM-SHA-256.
+
+| Role | Operation that must succeed |
+| --- | --- |
+| Producer admin | Named and full metadata reads and a settings read |
+| Legacy deletion | `kafkaTopicAdmin.DeleteTopic` on a scratch topic, then confirmed absence |
+| Probe client | One acknowledged probe. In ordinary mode also a fetch on the same client. |
+| Mirror consumer | A record written by a separate secured client |
+| Renewed mirror consumer | Run the real consumer loop without the three-second warmup. Remove the secret files and unset the variables, then delete and recreate the destination. Require one renewal and a fresh record, proving the sources are not read again. |
+
+Repeat one admin read with `PLAIN`. Then swap the two sides' CA and credentials one at a time and require failure, proving neither side borrows from the other. `kfake` drops the connection on a wrong password and franz-go retries until the caller's deadline, so give each expected credential failure a 300 ms context. Require `serverName` to fix, and its omission to reject, a certificate that does not match the dialed host. Keep this test under two seconds, since it runs inside the timed binary.
+
+**Readiness.** `TestSecureProcess` in the root package runs the real binary, with `-debug` on and off.
+
+| Settings | Required result |
+| --- | --- |
+| Valid TLS and SCRAM | `/ready` returns 200 within 15 seconds, then a clean SIGTERM exit |
+| Wrong CA | At least two failed reconciliation passes with `/ready` always 503 and `/healthz` always 200 |
+| Wrong password | At least one failed pass with the same HTTP results. `kfake` drops the connection instead of answering, so franz-go retries for up to 30 seconds. Allow 40 and run the cases in parallel. |
+| Broker error text | Use a `kfake` control function to answer `SaslAuthenticate` with `SASL_AUTHENTICATION_FAILED` and a message containing the sentinels. The log keeps the Kafka error code and drops the message. |
+| Malformed option | Exit 1 naming the field, with zero connections to the seed |
+
+Search the complete output of every child for the sentinel username, password, private key text, paths and variable names. None may appear. Check that `PLAIN` without TLS logs exactly one warning.
+
+Finish with the [secured broker](integration-tests.md#secured-broker-outside-parallel-runs) exercise, because `kfake` does not enforce Kafka permissions.
 
 ### Reconciliation and readiness
 
@@ -112,9 +152,15 @@ Add these focused checks for the new behavior. The root process tests build a te
 export GOTOOLCHAIN=go1.23.8
 go test -count=1 -run '^(TestProcess|TestServeLifecycle)$' .
 go test -count=1 ./pkg/config
+go test -count=1 -run '^TestSecureProcess$' .
+go test -count=1 -run '^(TestOldestProbeAge|TestSampleSchedule|TestSecureConnections)$' ./pkg/kmon
+go test -race -count=20 -run '^(TestOldestProbeAge|TestSampleSchedule)$' ./pkg/kmon
+go vet -tags throughput ./pkg/kmon
 go test -count=1 -run '^(TestProducerTopic|TestTickerIntervals|TestProducerSeeds|TestMirrorConfig|TestServiceConfigSnapshot|TestProbeOutage|TestFiveSlotOutage)$' ./pkg/kmon
 go test -race -count=20 -run '^(TestReconciliationMetrics|TestMonitoringReadiness|TestBrokerMapping|TestQuantileRefresh|TestQuantileLifecycle|TestKMonLifecycle)$' ./pkg/kmon
 ```
+
+Item 2 also needs one live rate check on the owned three-broker cluster. With `sampleFrequencyMs` 1, the increase of `kmon_sample_batches_total` over 40 seconds must be at least 99% of the requested batches, and each partition's produce successes must agree. With the default 100 ms, suspend only kmon for 2.1 seconds and require 20 or 21 new missed batches and no produce failure caused by the gap.
 
 Keep the README's formatting, vet, tagged lint, unit, race and build procedures. Make targets can format files. Include `go vet -tags integration,brokeroutage ./...` and `golangci-lint run --build-tags integration,brokeroutage` for the separate observer. For live verification use only a ready, exclusively owned three-broker cluster with verified advertised listeners. Preserve the eight cases, nine exact names, cleanup checks after every run, untimed `make all_tests`, three sequential timed processes with median at most 25 seconds and two separate race processes. Use `KMON_TEST_BROKERS` only for the owned seeds.
 

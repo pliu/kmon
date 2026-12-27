@@ -12,6 +12,7 @@ Use package `kmon`, Go testing and **testify/require** in the test goroutine. Se
 | --- | --- |
 | `manualClock` | Set a known time, advance it, expire due children and pause notifications independently of callbacks. Keep real parent cancellation and hook-stop behavior. |
 | `probeClient` | Copy records, support blocking, inline errors or success, withheld and repeated callbacks, and count close and active calls. Serialize callbacks outside the state lock. |
+| Controlled tickers | Follow `controlQuantileTicker` for the new `ageTicker` and `sampleTicker`: capture the requested period, deliver ticks by hand and observe the stop. Sample ticks carry explicit times. |
 | Poll script | Send arbitrary `kgo.Fetches` through the fake. Expose every poll entry. Use the next entry as a processing barrier only when a repoll is expected. Signal wait entry, duration, release, cancellation and loop exit separately. |
 | Counter snapshots | Keep `readMeasurementCounts` checks for explicit consume failure deltas. Preserve zero expectations elsewhere. Snapshot Prometheus counters with `Write` before and after, including each label under test. Run these cases sequentially. |
 | Incident and manager controls | Use a per-monitor warning sink capturing the actual topic and error, a counted wake and a scripted admin behind private read, delete and create operations. Inspect call order, identities, callbacks and cancellations. Gate waits and ticks with controlled signals. |
@@ -76,9 +77,58 @@ Replace the old expectation that a cold start waits for an offline leader and th
 * Require 64 stalled reservations and occupied slots, 66 total peak occupancy, zero waits, no stalled successes or samples and exactly 11,936 rejections plus 64 expirations. Replay expired copies before and after late callbacks, including a duplicate, with no measurements and one release per attempt. Run 100 recovered batches on the same monitor, UUID, client and context. Require 100 new successes and all four sample families per partition, no new failures, empty outstanding work and continued rejection of expired copies.
 * Keep `TestFiveSlotOutage` with L = 1 and five shared slots. Over 26 rounds each peer completes 26 probes. The middle holds one, rejects 25 and expires once without a shared wait. Complete late and require the next fresh batch to succeed.
 
+### Outstanding probe age
+
+Add `TestOldestProbeAge` for item 1. Use `manualClock`, a controlled age ticker and gathers from the default registry that create no children.
+
+| Case | Required evidence |
+| --- | --- |
+| Held callback | Run `Start` with three partitions, hold partition 1 from the initial batch and complete the others. Tick once a second without finishing warmup. Partition 1 reads exactly 1 to 12 seconds, so it is above 1 by the third second and above 10 by the twelfth, and it keeps rising after expiry at 5. Peers read 0. |
+| Queued and blocked | With one submission blocked in Produce and another queued behind it, report the blocked probe. After it is released, report the queued one from its own admission. |
+| Drain | Complete the held callbacks. The next refresh reads 0 on every partition. A duplicate callback changes nothing. |
+| Local rejection | Fill a partition. Further rejections do not change the age. |
+| Mirror | Hold two physical partitions admitted at different times. Only `partition="0"` exists and it shows the older one. After that completes it shows the younger. |
+| Ownership | Compute ages on monitor A, install B on the same labels, then commit A's values. B still reads 0. Repeat with a smaller B and after A retires. No removed label returns. |
+| Stop | Withdrawal, root cancellation and a standalone stop each remove the gauge before a blocked client close returns. |
+| Bounded work | A refresh adds no Produce, poll or admin call. Run refreshes against concurrent admission and callbacks under the race detector. |
+
+In `TestProbeOutage`, also check that partition 1's age equals the virtual time since its oldest held admission at the end of each block, and is 0 after recovery.
+
+### Sampling schedule
+
+Add `TestSampleSchedule` for item 2.
+
+* **Arithmetic.** At 100 ms, 1,000 steady ticks return 0 every time. A tick 2.1 s after the previous one returns 20. Cover jitter of 40% in both directions, two late ticks handled back to back, one tick stamped late by more than half a period, a tick earlier than the previous one and the maximum configurable period. In every case delivered plus missed equals the elapsed intervals plus the first tick, within one.
+* **Real loop.** Drive `Start` through a controlled sample ticker and check that it requests the configured period. A 2.1 s gap adds 20 missed batches, one delivered batch and one probe per partition, so nothing is replayed.
+* **Attribution.** With one partition full, a tick adds one delivered batch and one `local_rejection`, and no missed batch. The gap itself adds no produce failure.
+* **Boundaries.** The initial batch, a long warmup, a tick racing cancellation and a replacement whose first tick comes much later all add 0 missed batches. Counters continue across the replacement.
+
+### Sampling throughput
+
+Add `pkg/kmon/sampling_throughput_test.go` with the build constraint `throughput`, in package `kmon_test`. Use only `NewMonitorWithClients`, `Start` and the default gatherer, so the same file compiles against the unchanged code. Treat a missing sampling metric as not available.
+
+The injected client acknowledges inline and queues each record for its own `PollFetches`. Count Produce calls. After the real warmup, settle for one second and measure for six. Log requested, delivered and missed batches and probes per second for each case.
+
+| Partitions | Period | Purpose |
+| ---: | ---: | --- |
+| 3, 100, 300, 600 | 1 ms | Below and beyond local capacity |
+| 300 | 10 ms | Sustainable load |
+
+For each case require delivered plus missed batches to match elapsed time divided by the period within 2%. Missed batches must explain the shortfall at 600 partitions.
+
+**Baseline comparison.** Before any product edit, build the unchanged code. After items 1 and 2, and again at the end, build the candidate. Keep the baseline binary outside the checkout until the batch is finished. If it is lost, add this one file to a separate unmodified copy of commit `c74265c` and rebuild it there with the same Go version.
+
+```sh
+go test -c -tags throughput -o "$TMPDIR/baseline.test" ./pkg/kmon
+go test -c -tags throughput -o "$TMPDIR/candidate.test" ./pkg/kmon
+"$TMPDIR/candidate.test" -test.v -test.count=1 -test.run '^TestSamplingThroughput$'
+```
+
+Compare probes per second at 600 partitions and 1 ms, where the sampler is saturated and any added cost shows. Alternate five baseline and five candidate runs of that case on an idle host, one at a time. The median candidate rate must be at least 98% of the median baseline rate. Keep every result. If spread within one binary exceeds 2%, add pairs before deciding.
+
 ### Failure breakdown
 
-Item 5 extends `outageSnapshot` and the existing counter test helpers. Keep the original independent admission observations in `outageRun.round`. Measure deltas for every cause relative to a baseline at each barrier. Verify the exact exported name, label set, legal cause values and the equality between each total delta and its three cause deltas. Gather without creating children when checking absence. Keep the legacy four-counter helper's one-label contract.
+These checks use `outageSnapshot` and the existing counter test helpers. Keep the original independent admission observations in `outageRun.round`. Measure deltas for every cause relative to a baseline at each barrier. Verify the exact exported name, label set, legal cause values and the equality between each total delta and its three cause deltas. Gather without creating children when checking absence. Keep the legacy four-counter helper's one-label contract.
 
 | Scenario | Local rejection | Expiration | Callback error | Total |
 | --- | ---: | ---: | ---: | ---: |

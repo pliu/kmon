@@ -12,7 +12,7 @@ Correlate delivery and consumption within a single monitor UUID. Count real fail
 | Producer result | Captured source target, actual send time, decision time and error. The callback's returned partition is unreliable on rejection. |
 | `handleConsumedRecord(record, consumeTime)` | Check UUID, parse a signed base-10 64-bit timestamp and evaluate correlation under the monitor lock. Use the local poll time for every record from that poll. |
 | `producerAckStats`, `p2bStats`, `b2cStats`, `e2eStats` | Separate maps of `*stats.Stats` per instance. One key per physical partition in normal mode and only key zero in mirror mode. |
-| `metrics.go` | Process-wide Prometheus vectors with decimal `partition` labels. Latency gauges also carry `quantile` values `p50` and `p99`. Preserve every existing label set. Only the new breakdown adds `cause` and only the new information gauge uses `broker_id`. No topic, error text or UUID labels. |
+| `metrics.go` | Process-wide Prometheus vectors with decimal `partition` labels. Latency gauges also carry `quantile` values `p50` and `p99`. Preserve every existing label set. Only the failure breakdown adds `cause` and only the information gauge uses `broker_id`. The outstanding age has the `partition` label alone and the sampling metrics have none. No topic, error text or UUID labels. |
 
 ## Interactions
 
@@ -67,7 +67,7 @@ Only `recordObservation` credits consume success and its three windows, includin
 
 ### Produce failure causes
 
-Item 5 preserves `ProduceMessageFailureCount` and every existing alert on `kmon_produce_message_failure_count{partition}`. Add one `promauto.NewCounterVec` in `metrics.go` named `kmon_produce_message_failures_by_cause_total` with labels in order `partition`, `cause`. Register once. Allow only the three values in the [publisher decisions](monitor.md#failure-classification).
+Keep `ProduceMessageFailureCount` and every existing alert on `kmon_produce_message_failure_count{partition}`. The breakdown is `kmon_produce_message_failures_by_cause_total` with labels in order `partition`, `cause`. Allow only the three values in the [publisher decisions](monitor.md#failure-classification).
 
 | Cause | Operator interpretation |
 | --- | --- |
@@ -75,9 +75,9 @@ Item 5 preserves `ProduceMessageFailureCount` and every existing alert on `kmon_
 | `expiration` | An admitted probe reached its five-second deadline, possibly still in the queue. |
 | `callback_error` | A timely callback reported a delivery error, which may also originate in the client. |
 
-Use the same decimal `measurementPartition(target)` for both increments. Keep children lazy and cumulative across monitor replacement, recovery, shrinkage and window expiry. Bound the new series to three per measurement index ever failing, with only index zero in mirror mode. Never label by error, broker or timestamp. At a settled observation the original total for each label equals the sum of its causes since process start. A scrape can straddle two increments on distinct collectors. Test the equality at processing barriers.
+Use the same decimal `measurementPartition(target)` for both increments. Keep children lazy and cumulative across monitor replacement, recovery, shrinkage and window expiry. This bounds the breakdown to three per measurement index ever failing, with only index zero in mirror mode. Never label by error, broker or timestamp. At a settled observation the original total for each label equals the sum of its causes since process start. A scrape can straddle two increments on distinct collectors. Test the equality at processing barriers.
 
-Include both rates in the README, in failures per second. Compare local skips with failures after admission over the same interval.
+The README shows both rates, in failures per second. Compare local skips with failures after admission over the same interval.
 
 ```promql
 sum by (job, instance, partition) (
@@ -104,7 +104,70 @@ The monitor publishes two gauges per measurement index from startup through [ret
 
 `recordObservation` updates the timestamp alongside the consume counter under `Monitor.mu`. A held observation contributes its original poll time after timely acknowledgement. Reordered callbacks cannot move the gauge backwards. A rejected record, a failed fetch or an acknowledgement alone cannot advance it. No ticker or scrape is needed to record a success.
 
-Window expiry leaves both gauges in place. With a new monitor, each timestamp starts at zero. A mirror consumer renewal keeps the existing value because the monitor continues. Any eligible destination record can advance the shared index zero. Item 3 also updates the [current monitor’s readiness maximum](process.md#readiness) from this same eligible event under the same lock. A local skip, expiration or rejected callback cannot confer readiness.
+Window expiry leaves both gauges in place. With a new monitor, each timestamp starts at zero. A mirror consumer renewal keeps the existing value because the monitor continues. Any eligible destination record can advance the shared index zero. The same event also updates the [current monitor’s readiness maximum](process.md#readiness) from this same eligible event under the same lock. A local skip, expiration or rejected callback cannot confer readiness.
+
+### Oldest outstanding probe
+
+Item 1 adds one gauge in `metrics.go`.
+
+| Gauge | Value |
+| --- | --- |
+| `kmon_oldest_outstanding_probe_age_seconds{partition}` | Seconds since admission of the oldest probe still holding capacity. 0 when the active partition has none. |
+
+It covers [queued, blocked, submitted and expired-but-held probes](monitor.md#oldest-outstanding-probe) and refreshes every second from startup until [retirement](monitor-lifecycle.md#outstanding-age). Mirror mode reports the maximum over all source partitions at `partition="0"`. It describes the producer side only, in both modes. An absent series means no active monitor owns the partition.
+
+This gauge moves while a hang is happening. Latency windows contain only completed probes, and expirations start after five seconds.
+
+Add these queries to the README next to the stall alert. The first finds a producer stall:
+
+```promql
+kmon_oldest_outstanding_probe_age_seconds > 1
+```
+
+The second finds slow or stopped consumption while the producer keeps up:
+
+```promql
+(time() - kmon_last_successful_consume_timestamp_seconds > 5)
+and on (job, instance, partition) (kmon_oldest_outstanding_probe_age_seconds < 1)
+```
+
+| Outstanding age | Last consume | Likely cause |
+| --- | --- | --- |
+| Rising | Stale | Producer backlog: the broker, the network or the producer client |
+| Near zero | Stale | Consumption, or the mirror's copy mechanism |
+| Near zero | Recent | Healthy |
+
+Explain in the README that the second query also matches during warmup, when the consume timestamp is still zero, and that the 5-second limit must exceed several sample periods. Suggest `for: 10s` if the first query is used as an alert. Keep the existing consumption alert unchanged.
+
+### Sampling coverage
+
+Item 2 adds three unlabelled metrics. They describe [batches, not probes](monitor.md#sampling-schedule).
+
+| Metric | Type | Value |
+| --- | --- | --- |
+| `kmon_sample_period_seconds` | Gauge | Configured time between batches. Set once when `NewKMonFromConfig` succeeds, so it is correct on the first scrape. |
+| `kmon_sample_batches_total` | Counter | Scheduled batches that finished admission on every partition |
+| `kmon_missed_sample_batches_total` | Counter | Batch intervals the local sampler skipped |
+
+Both counters start at zero and accumulate across monitor replacements. A missed batch adds nothing to the produce failure total or its causes, because no probe was attempted. A full partition adds only `local_rejection`, because its batch was delivered.
+
+Add these queries to the README. The first is the achieved rate in batches per second, to compare with `1 / kmon_sample_period_seconds`. The second is the achieved fraction of the requested rate. The third is the fraction lost to a slow local sampler.
+
+```promql
+rate(kmon_sample_batches_total[5m])
+```
+
+```promql
+rate(kmon_sample_batches_total[5m]) * kmon_sample_period_seconds
+```
+
+```promql
+rate(kmon_missed_sample_batches_total[5m]) * kmon_sample_period_seconds
+```
+
+In ordinary mode, multiply batches by the number of active partitions to get attempted probes per second.
+
+The second and third results add up to about 1 over a stable interval. Warmup, repair and restarts lower the second without raising the third. Advise operators to raise `sampleFrequencyMs` when the third stays above 0.01: probes skipped during local overload never reach the latency windows, so the distribution looks better than it should.
 
 ### Latency refresh and expiry
 
@@ -132,7 +195,7 @@ On stop or confirmed withdrawal, immediately clear every pair the outgoing monit
 
 ### Broker attribution
 
-Item 6 adds the ordinary-mode gauge `kmon_partition_broker_info{partition,broker_id}`. Use the actual sole replica of the [confirmed producer layout](topic-assignment.md), including an unavailable broker. Both values are decimal strings, including broker ID zero. The gauge value is 1. Omit unknown and multi-replica assignments and all mirror mappings. Preserve the latency and freshness labels. [Ownership and retirement](monitor-lifecycle.md#broker-mapping) limit the mapping to one current child per attributable partition.
+Ordinary mode exports the gauge `kmon_partition_broker_info{partition,broker_id}`. Use the actual sole replica of the [confirmed producer layout](topic-assignment.md), including an unavailable broker. Both values are decimal strings, including broker ID zero. The gauge value is 1. Omit unknown and multi-replica assignments and all mirror mappings. Preserve the latency and freshness labels. [Ownership and retirement](monitor-lifecycle.md#broker-mapping) limit the mapping to one current child per attributable partition.
 
 Publish this PromQL example with the [existing stall alert](../../../../README.md#alerting-on-stalled-consumption). Keep its 30-second hold and original unjoined detection rule so changes of broker label do not restart the alert timer. This enrichment query returns the same stalled partitions and adds `broker_id` where known. The active-gauge fallback preserves unmapped and mirror stalls.
 

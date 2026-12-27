@@ -2,22 +2,23 @@
 
 ## Responsibility
 
-A confirmed withdrawal removes all latency, freshness and broker information gauges still owned by the outgoing monitor before the service exposes a nil pointer. Standalone stop and root cancellation also retire gauges. A successor can start while earlier clients are still closing, even if the partition count shrinks.
+A confirmed withdrawal removes all latency, freshness, outstanding-age and broker information gauges still owned by the outgoing monitor before the service exposes a nil pointer. Standalone stop and root cancellation also retire gauges. A successor can start while earlier clients are still closing, even if the partition count shrinks.
 
 ## Interface
 
-Keep `KMon.currentMonitor()`, the two lifecycle callback signatures, monitor constructors and `Monitor.Start(ctx)` unchanged. Extend the existing guard in `pkg/kmon/metrics.go` for items 3 and 6.
+Keep `KMon.currentMonitor()`, the two lifecycle callback signatures, monitor constructors and `Monitor.Start(ctx)` unchanged. The guard in `pkg/kmon/metrics.go` owns every per-partition gauge. Item 1 extends it to the outstanding age.
 
 | Element | Contract |
 | --- | --- |
 | `quantilePair` in `metrics.go` | A gauge vector pointer and a decimal partition label identify both quantile children. |
 | `gaugesMu` and `quantileOwners` | One mutex protects pair mutations and the map from each published pair to its last publishing `*Monitor`. An absent entry means there is no owned pair to remove. |
 | `Monitor.gaugesRetired` in `monitor.go` | Protected by the same mutex. Initially false, permanently true after retirement. An earlier withdrawal prevents startup from claiming labels. |
-| `startFreshness` and `freshnessOwners` | Before launching workers, claim both freshness gauges for every measurement label under `gaugesMu`. The latest monitor to start owns each label. |
+| `startFreshness` and `freshnessOwners` | Before launching workers, claim both freshness gauges and the outstanding-age gauge for every measurement label under `gaugesMu`. The latest monitor to start owns each label. |
+| `commitProbeAges(ctx, ages)` (item 1) | Publish one complete refresh under a single `gaugesMu` acquisition, only to labels this monitor still owns. |
 | `commitQuantiles` | Accept context, vector, partition label, ordered values and availability. Serialize eligibility, both child operations and ownership together. |
 | `deleteQuantilesLocked` | With the mutex held, delete both children and forget the entry only when the receiver still owns the pair. |
-| Presence owner (item 3) | A private monitor pointer under `gaugesMu` identifies the publisher of the process gauge. A standalone monitor does not claim it. |
-| Placement owners (item 6) | Track the current owner and decimal broker label per physical partition under `gaugesMu`. Use one new `GaugeVec` for [assignment information](measurements.md#broker-attribution). |
+| Presence owner | A private monitor pointer under `gaugesMu` identifies the publisher of the process gauge. A standalone monitor does not claim it. |
+| Placement owners | Track the current owner and decimal broker label per physical partition under `gaugesMu`. Use one `GaugeVec` for [assignment information](measurements.md#broker-attribution). |
 | `retireGauges()` | Synchronously disable this monitor's future commits and clear its remaining gauges, including presence and placement. Safe to repeat and safe before the first refresh. |
 
 Ownership uses monitor pointer identity. Even when the same broker always receives a particular partition, successive monitors still have separate lifetimes and samples.
@@ -36,7 +37,7 @@ sequenceDiagram
     K->>K: Clear current pointer
     K->>A: Cancel child
     K->>B: Install after confirmation
-    B->>G: Publish active partitions and zero timestamps
+    B->>G: Publish active partitions, zero timestamps and zero ages
     B->>G: Publish latency pairs after warmup
     A->>G: Late commit or stop has no effect
 ```
@@ -52,6 +53,16 @@ sequenceDiagram
 ### Freshness
 
 At startup each measurement index gets an active gauge of 1 and a fresh timestamp child initialized to zero. The monitor detaches any previous timestamp child for that label before caching its own handle. Under `Monitor.mu`, eligible [observations](measurements.md#consumption-freshness) update that handle directly. Delayed work on a detached handle cannot republish the series or change a successor's timestamp. The same monitor keeps its handles through window expiry and mirror subscription renewal. Its [readiness maximum](process.md#readiness) is private to that instance and starts unset. A late update on a retired instance cannot make a successor ready.
+
+### Outstanding age
+
+`startFreshness` sets `kmon_oldest_outstanding_probe_age_seconds` to 0 next to the active gauge, in the same critical section. The age shares `freshnessOwners`, so all three gauges appear and disappear together. No separate owner map or cached handle is needed.
+
+`commitProbeAges` receives values already computed [under the monitor lock](monitor.md#oldest-outstanding-probe) and never takes that lock itself. Build the labels first. With `gaugesMu` held, return if the monitor is retired or its context is done. Then skip any label whose `freshnessOwners` entry is another monitor and set the rest. A refresh that was computed before a handoff therefore cannot overwrite the successor's value or bring back a removed partition.
+
+`retireGauges` deletes the age child in its existing loop over `freshnessOwners`. Renewing a mirror consumer leaves it alone.
+
+The three sampling metrics of item 2 have no owner. The period is fixed for the process, and both counters accumulate across monitors like the message counters.
 
 ### Quantiles
 
@@ -69,6 +80,6 @@ The manager serializes notifications and withdrawal. Computation is linear in th
 
 Retirement holds the same mutex while marking the monitor retired and scanning the ownership maps. Clear the process presence gauge to 0 only if this monitor owns it. Drop the owner pointer and keep the collector registered. Remove only vector entries still owned by that monitor, including partitions absent from the successor. A commit that finishes first is covered by cleanup. A later commit sees the permanent flag, even if cancellation is delayed. Repeated retirement has no effect. The scan needs neither the successor's count nor `m.measurements`, which becomes nil during teardown.
 
-Keep the mutex off probe, fetch, counter and deadline paths. In addition to existing commits, initialization and retirement, use this lock for presence, placement changes and the short readiness retirement check. The manager can enter retirement under `reconcileMu`. While holding `gaugesMu`, never acquire `Monitor.mu`, a statistics lock or `reconcileMu`, wait for workers, cancel contexts or call Kafka. Prometheus uses its own synchronization for collection.
+Keep the mutex off probe, fetch, counter and deadline paths. In addition to quantile and age commits, initialization and retirement, use this lock for presence, placement changes and the short readiness retirement check. The manager can enter retirement under `reconcileMu`. While holding `gaugesMu`, never acquire `Monitor.mu`, a statistics lock or `reconcileMu`, wait for workers, cancel contexts or call Kafka. Prometheus uses its own synchronization for collection.
 
-An unchanged reconciliation, uncertain metadata before withdrawal, temporary broker outage or mirror consumer renewal keeps the current monitor. A failed repair after withdrawal leaves the outgoing gauges absent across retries. Expiry and retirement leave the four existing message counters and the new failure cause counters cumulative, including removed partition labels. They also preserve process reconciliation history.
+An unchanged reconciliation, uncertain metadata before withdrawal, temporary broker outage or mirror consumer renewal keeps the current monitor. A failed repair after withdrawal leaves the outgoing gauges absent across retries. Expiry and retirement leave the message, failure cause and sample batch counters cumulative, including removed partition labels. They also preserve process reconciliation history.
