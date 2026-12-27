@@ -1,0 +1,53 @@
+# One secured broker for the "Separate secured broker" exercise in README.md.
+# It shares no name, port or network with docker-compose.yml.
+name: kmon-secure
+
+services:
+  kafka-secure:
+    image: confluentinc/cp-kafka:7.8.0
+    hostname: kafka-secure
+    container_name: kmon-secure-kafka
+    ports:
+      - "127.0.0.1:19093:19093"
+    environment:
+      CLUSTER_ID: 'a21vbi1zZWN1cmUtdGVzdA'
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@127.0.0.1:9093'
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'SETUP'
+
+      # Only KMON is published. SETUP and CONTROLLER accept connections from
+      # inside the container alone. The image's startup script demands a
+      # password-protected store and a global JAAS file when a listener name
+      # ends in SSL or starts with SASL_, so use a neutral name.
+      KAFKA_LISTENERS: 'SETUP://127.0.0.1:9092,CONTROLLER://127.0.0.1:9093,KMON://0.0.0.0:19093'
+      KAFKA_ADVERTISED_LISTENERS: 'SETUP://127.0.0.1:9092,KMON://localhost:19093'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'SETUP:PLAINTEXT,CONTROLLER:PLAINTEXT,KMON:SASL_SSL'
+
+      KAFKA_LISTENER_NAME_KMON_SASL_ENABLED_MECHANISMS: 'SCRAM-SHA-512'
+      KAFKA_LISTENER_NAME_KMON_SCRAM___SHA___512_SASL_JAAS_CONFIG: 'org.apache.kafka.common.security.scram.ScramLoginModule required;'
+      KAFKA_LISTENER_NAME_KMON_SSL_KEYSTORE_TYPE: 'PEM'
+      KAFKA_LISTENER_NAME_KMON_SSL_KEYSTORE_LOCATION: '/etc/kafka/secrets/broker.pem'
+
+      # Plaintext connections are ANONYMOUS, and only SETUP and CONTROLLER
+      # accept them. Every user on KMON needs an explicit rule.
+      KAFKA_AUTHORIZER_CLASS_NAME: 'org.apache.kafka.metadata.authorizer.StandardAuthorizer'
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
+      KAFKA_SUPER_USERS: 'User:ANONYMOUS'
+
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    volumes:
+      # The broker sees only its own certificate and key.
+      - type: bind
+        source: ${KMON_SECURE_DIR:?set KMON_SECURE_DIR to the private directory that holds broker/broker.pem}/broker
+        target: /etc/kafka/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ['CMD', 'kafka-broker-api-versions', '--bootstrap-server', '127.0.0.1:9092']
+      interval: 5s
+      timeout: 10s
+      retries: 12

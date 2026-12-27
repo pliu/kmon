@@ -122,6 +122,31 @@ Mirror mode, with a different authority, mutual TLS and separate credentials for
 }
 ```
 
+#### Kafka permissions
+
+On a cluster with access control, give each configured user these permissions. kmon uses no consumer group, so it needs no group permission.
+
+| User | Resource | Operations |
+| --- | --- | --- |
+| Producer side, both modes | `producerMonitoringTopic` | Describe, DescribeConfigs, Create, Delete, Write |
+| Producer side, ordinary mode | `producerMonitoringTopic` | also Read |
+| Producer side, older brokers | Cluster | IdempotentWrite, where the broker does not accept Write on a topic for idempotent producers |
+| Consumer side, mirror mode | `consumerMonitoringTopic` | Describe, Read |
+
+Describe on other topics is optional. Kafka leaves topics out of the full listing when the user cannot describe them, and kmon uses that listing to find brokers that are offline when a topic is first created.
+
+Kafka already includes Describe in Read, Write and Delete, so on current brokers kmon also works without a separate Describe rule.
+
+A missing permission shows up in different places.
+
+| Missing | Symptom |
+| --- | --- |
+| Create, Delete or DescribeConfigs | The log reports `failed to reconcile topic` with `TOPIC_AUTHORIZATION_FAILED` when kmon next needs that permission. Create is needed to create or replace the topic, Delete only to replace an incompatible topic and DescribeConfigs to check an existing topic at startup. |
+| Write | Nothing is logged. `kmon_produce_message_failure_count` rises and `/ready` stays 503. |
+| Read, on either side | Nothing is logged. `kmon_consume_message_failure_count` rises while `kmon_produce_message_count` also rises, and `/ready` stays 503. |
+
+The [separate secured broker](#separate-secured-broker) exercise checks that the documented permissions are sufficient.
+
 #### Troubleshooting rejected connections
 
 Settings that load correctly can still be rejected by a broker, or can reject the broker's certificate. kmon then keeps running and retrying. `/healthz` stays 200 and `/ready` never leaves 503.
@@ -140,7 +165,7 @@ For a rejected producer, the logged cause narrows down the setting.
 | `x509: certificate signed by unknown authority` | `tls.ca` must contain the authority that signed the broker's certificate. |
 | `SASL_AUTHENTICATION_FAILED` | `sasl.username` and `sasl.password`. kmon drops the broker's own message, because it can quote private data. |
 | `EOF` | The broker closed the connection. Some do this instead of reporting a wrong password. The first failure can take about 30 seconds to appear. |
-| `TOPIC_AUTHORIZATION_FAILED` | The login works, but the user lacks a permission on `producerMonitoringTopic`. |
+| `TOPIC_AUTHORIZATION_FAILED` | The login works, but the user lacks Create, Delete or DescribeConfigs on `producerMonitoringTopic`. A missing Read or Write is not logged. See [Kafka permissions](#kafka-permissions). |
 
 ## Metrics listener and shutdown
 
@@ -399,6 +424,9 @@ go test -race -count=1 -run '^(TestProducerTopic|TestServiceConfigSnapshot)$' ./
 go test -count=1 -v -run '^TestSecureConnections$' ./pkg/kmon
 go test -race -count=5 -run '^TestSecureConnections$' ./pkg/kmon
 
+# TLS and SASL settings: validation, loading, redaction and client options
+go test -count=1 -v -run '^(TestSecurityConfig|TestClientSecurity|TestSASLErrorText)$' ./pkg/config ./pkg/clients
+
 # Outstanding probe age and missed sampling intervals
 go test -count=1 -run '^(TestOldestProbeAge|TestSampleSchedule)$' ./pkg/kmon
 go test -race -count=20 -run '^(TestOldestProbeAge|TestSampleSchedule)$' ./pkg/kmon
@@ -620,4 +648,237 @@ After all checks, stop only the dedicated repository Compose cluster started wit
 
 ```sh
 make stop_kafka
+```
+
+### Separate secured broker
+
+This exercise checks the [Kafka permissions](#kafka-permissions) and rejected settings against a real broker that enforces them. It uses its own deployment, [docker-compose.secure.yml](docker-compose.secure.yml), which can run next to the other Compose cluster. Only the TLS and SASL listener is published, on `127.0.0.1:19093`. Setup commands run inside the container.
+
+Run every block in order, from the repository root, in **one Bash or Zsh shell**. You need Docker, OpenSSL and curl. **If a step fails**, run `stop_kmon` if kmon is still running, keep the logs and go to step 7.
+
+**Prepare the files.** This creates a private directory outside the checkout with two certificate authorities, a broker certificate for `localhost` and random passwords. The broker mounts only the `broker` subdirectory. Its files are readable inside the container, but the private parent directory protects them on the host.
+
+If the block prints `FAILED`, it has created no keys or passwords. Set `TMPDIR` to an existing directory outside the checkout and run the block again before you continue.
+
+```sh
+export GOTOOLCHAIN=go1.23.8
+go build -o build/kmon .
+CHECKOUT="$(pwd -P)"
+unset KMON_SECURE_DIR
+if SECURE_DIR="$(mktemp -d)" && [ -n "$SECURE_DIR" ] && SECURE_DIR="$(cd "$SECURE_DIR" && pwd -P)"; then
+  case "$SECURE_DIR/" in
+    "$CHECKOUT"/*) rmdir "$SECURE_DIR" ;;
+    *) export KMON_SECURE_DIR="$SECURE_DIR" ;;
+  esac
+fi
+(
+  if [ -z "$KMON_SECURE_DIR" ]; then echo "FAILED: no private directory outside the checkout, check TMPDIR"; exit 1; fi
+  set -e
+  umask 077
+  cd "$KMON_SECURE_DIR"
+  for name in ca unrelated-ca; do
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=kmon $name" -keyout "$name.key" -out "$name.pem"
+  done
+  openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout broker.key -out broker.csr
+  echo 'subjectAltName=DNS:localhost' >broker.ext
+  openssl x509 -req -days 2 -in broker.csr -CA ca.pem -CAkey ca.key -set_serial 1 -extfile broker.ext -out broker.crt
+  mkdir broker
+  cat broker.key broker.crt >broker/broker.pem
+  chmod 755 broker
+  chmod 644 broker/broker.pem
+  for name in producer consumer wrong; do openssl rand -hex 24 >"$name.password"; done
+)
+```
+
+**Start the broker.** The second line must fail and name `KMON_SECURE_DIR`.
+
+```sh
+docker compose -f docker-compose.secure.yml config --quiet && echo "configuration is valid"
+env -u KMON_SECURE_DIR docker compose -f docker-compose.secure.yml config --quiet
+docker compose -f docker-compose.secure.yml up --detach --wait
+```
+
+**Create the users and permissions.** Passwords go through standard input, so they never appear in a process list.
+
+```sh
+SUFFIX="$(openssl rand -hex 4)"
+TOPIC="kmon-secure-$SUFFIX"
+PRODUCER="producer-$SUFFIX"
+CONSUMER="consumer-$SUFFIX"
+
+broker() {
+  docker compose -f docker-compose.secure.yml exec -T kafka-secure "$1" --bootstrap-server 127.0.0.1:9092 "${@:2}"
+}
+add_user() { # username, password file
+  printf 'SCRAM-SHA-512=password=%s\n' "$(cat "$KMON_SECURE_DIR/$2")" |
+    broker kafka-configs --alter --entity-type users --entity-name "$1" --add-config-file /dev/stdin
+}
+
+add_user "$PRODUCER" producer.password
+add_user "$CONSUMER" consumer.password
+broker kafka-acls --add --allow-principal "User:$PRODUCER" --topic "$TOPIC" \
+  --operation Describe --operation DescribeConfigs --operation Create \
+  --operation Delete --operation Write --operation Read </dev/null
+broker kafka-acls --add --allow-principal "User:$CONSUMER" --topic "$TOPIC" \
+  --operation Describe --operation Read </dev/null
+broker kafka-acls --list </dev/null
+```
+
+**Write the configurations and helpers.** Choose another `METRICS_PORT` if 12112 is in use.
+
+```sh
+METRICS_PORT=12112
+
+kafka_object() { # username, password file, CA file
+  cat <<EOF
+{
+    "seedBrokers": ["localhost:19093"],
+    "tls": { "ca": { "file": "$KMON_SECURE_DIR/$3" } },
+    "sasl": {
+      "mechanism": "SCRAM-SHA-512",
+      "username": "$1",
+      "password": { "file": "$KMON_SECURE_DIR/$2" }
+    }
+  }
+EOF
+}
+ordinary_config() { # password file, CA file
+  cat <<EOF
+{
+  "producerKafkaConfig": $(kafka_object "$PRODUCER" "$1" "$2"),
+  "producerMonitoringTopic": "$TOPIC"
+}
+EOF
+}
+ordinary_config producer.password ca.pem >"$KMON_SECURE_DIR/valid.json"
+ordinary_config wrong.password ca.pem >"$KMON_SECURE_DIR/wrong-password.json"
+ordinary_config producer.password unrelated-ca.pem >"$KMON_SECURE_DIR/unrelated-ca.json"
+cat >"$KMON_SECURE_DIR/mirror.json" <<EOF
+{
+  "producerKafkaConfig": $(kafka_object "$PRODUCER" producer.password ca.pem),
+  "producerMonitoringTopic": "$TOPIC",
+  "consumerKafkaConfig": $(kafka_object "$CONSUMER" consumer.password ca.pem),
+  "consumerMonitoringTopic": "$TOPIC"
+}
+EOF
+
+start_kmon() { # configuration name, log name
+  KMON_LOG="$KMON_SECURE_DIR/$2.log"
+  ./build/kmon -debug -config.path "$KMON_SECURE_DIR/$1.json" -metrics.port "$METRICS_PORT" >"$KMON_LOG" 2>&1 &
+  KMON_PID=$!
+}
+stop_kmon() {
+  kill "$KMON_PID"
+  wait "$KMON_PID"
+  echo "kmon exit status $?"
+}
+http_status() { # path
+  curl --silent --output /dev/null --max-time 2 --write-out '%{http_code}' "http://localhost:$METRICS_PORT/$1"
+}
+await_ready() {
+  WAIT_START=$SECONDS
+  until [ "$(http_status ready)" = 200 ]; do
+    if [ $((SECONDS - WAIT_START)) -ge 15 ]; then echo "FAILED: not ready after 15 seconds"; return 1; fi
+    sleep 0.2
+  done
+  echo "ready after about $((SECONDS - WAIT_START)) seconds"
+}
+await_failures() { # expected cause
+  curl --silent --fail --output /dev/null --retry 10 --retry-connrefused --retry-delay 1 "http://localhost:$METRICS_PORT/healthz"
+  WAIT_START=$SECONDS
+  while :; do
+    PASSES="$(grep 'failed to reconcile topic' "$KMON_LOG" | grep -c "$1")"
+    STATUS="$(http_status healthz) $(http_status ready)"
+    if [ "$STATUS" != "200 503" ]; then echo "FAILED: healthz and ready returned $STATUS"; return 1; fi
+    if [ "$PASSES" -ge 2 ]; then break; fi
+    if [ $((SECONDS - WAIT_START)) -ge 120 ]; then echo "FAILED: only $PASSES failed passes"; return 1; fi
+    sleep 0.2
+  done
+  echo "$PASSES failed passes with: $1"
+  curl --silent "http://localhost:$METRICS_PORT/metrics" | grep -E '^kmon_(monitor_present|reconciliation_failures_total) '
+}
+topic_state() { # identity, layout, settings and end offsets
+  broker kafka-topics --describe --topic "$TOPIC" </dev/null
+  broker kafka-get-offsets --topic "$TOPIC" </dev/null
+}
+topic_id() {
+  broker kafka-topics --describe --topic "$TOPIC" </dev/null | sed -n 's/.*TopicId: \([^[:space:]]*\).*/\1/p'
+}
+```
+
+**1. Start on the absent topic.** The listing must be empty. kmon creates the topic and becomes ready within 15 seconds.
+
+```sh
+broker kafka-topics --list </dev/null
+start_kmon valid 1-create
+await_ready
+CREATED_ID="$(topic_id)"
+topic_state
+stop_kmon
+```
+
+**2. Restart.** kmon must reuse the same topic ID.
+
+```sh
+start_kmon valid 2-restart
+await_ready
+if [ "$(topic_id)" = "$CREATED_ID" ]; then echo "same topic ID"; else echo "FAILED: topic ID changed"; fi
+stop_kmon
+```
+
+**3. Correct an incompatible topic.** Recreate the topic with two partitions while kmon is stopped. kmon must replace it with one partition under a new ID. This is the only step in which kmon deletes a topic.
+
+```sh
+broker kafka-topics --delete --topic "$TOPIC" </dev/null
+broker kafka-topics --create --topic "$TOPIC" --partitions 2 --replication-factor 1 </dev/null
+WRONG_ID="$(topic_id)"
+topic_state
+start_kmon valid 3-correct
+await_ready
+if [ "$(topic_id)" != "$WRONG_ID" ]; then echo "new topic ID"; else echo "FAILED: topic was not replaced"; fi
+topic_state
+stop_kmon
+```
+
+**4. Mirror mode.** The consumer side logs in as the other user, which has only Describe and Read. Both sides use the same topic, so no relay is needed.
+
+```sh
+start_kmon mirror 4-mirror
+await_ready
+stop_kmon
+```
+
+**5. Rejected settings.** Each run must report two failed passes, with `/healthz` at 200 and `/ready` at 503 throughout. The topic must not change.
+
+```sh
+topic_state >"$KMON_SECURE_DIR/before.txt"
+start_kmon wrong-password 5-wrong-password
+await_failures SASL_AUTHENTICATION_FAILED
+stop_kmon
+start_kmon unrelated-ca 5-unrelated-ca
+await_failures 'certificate signed by unknown authority'
+stop_kmon
+topic_state >"$KMON_SECURE_DIR/after.txt"
+if cmp "$KMON_SECURE_DIR/before.txt" "$KMON_SECURE_DIR/after.txt"; then echo "topic unchanged"; else echo "FAILED: topic changed"; fi
+```
+
+**6. Search all output.** No username, password or line of key text may appear in any of the six logs. The first search proves that the patterns work, so it must find matches.
+
+```sh
+(
+  cd "${KMON_SECURE_DIR:?}" || exit 1
+  { echo "$PRODUCER"; echo "$CONSUMER"; cat ./*.password; grep -hv -e '-----' ./*.key; } >secrets.txt
+  if grep -qF -f secrets.txt valid.json; then echo "patterns work"; else echo "FAILED: patterns match nothing"; fi
+  wc -l ./*.log
+  if grep -F -f secrets.txt ./*.log; then echo "FAILED: secret found"; else echo "no secret found"; fi
+)
+```
+
+**7. Clean up.** Copy any logs you want to keep first. Delete the exact topic and check that the listing is empty. Then remove only this deployment and its files.
+
+```sh
+broker kafka-topics --delete --topic "$TOPIC" </dev/null
+broker kafka-topics --list </dev/null
+docker compose -f docker-compose.secure.yml down --volumes
+rm -rf "$KMON_SECURE_DIR"
 ```
