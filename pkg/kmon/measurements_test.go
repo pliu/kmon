@@ -1,6 +1,7 @@
 package kmon
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strconv"
@@ -96,6 +97,51 @@ func TestProbeMeasurements(t *testing.T) {
 	}
 	t.Run("mirror stall and recovery", testMirrorRecovery)
 	t.Run("concurrent delivery", testConcurrentDelivery)
+	t.Run("shared success counters", testSharedSuccessCounters)
+}
+
+// Each monitor keeps its own handles, but the series belong to the process.
+func testSharedSuccessCounters(t *testing.T) {
+	const partition = 2
+	_, want := gatherMeasurements(t)
+	requireCounters := func() {
+		t.Helper()
+		_, got := gatherMeasurements(t)
+		require.Equal(t, want, got)
+	}
+	probe := func(m *Monitor, client *probeClient, ctx context.Context) {
+		t.Helper()
+		m.publishProbe(ctx, partition)
+		sent := await(t, client.probes)
+		// No series may appear before the first success.
+		requireCounters()
+		sent.complete(&sent.record, nil)
+		want[counterSeries{producedMetric, "2"}]++
+		requireCounters()
+		m.handleConsumedRecord(&sent.record, time.Now())
+		want[counterSeries{consumedMetric, "2"}]++
+		requireCounters()
+	}
+	start := func(id string) (*Monitor, *probeClient, context.Context, func()) {
+		client := newProbeClient()
+		client.holdCallbacks()
+		m := NewMonitorWithClients(client, "topic", client, id, partition+1, time.Hour, time.Minute, false)
+		ctx, stop := startTestPublisher(t, m)
+		return m, client, ctx, stop
+	}
+
+	old, oldClient, oldCtx, stopOld := start("old")
+	require.Equal(t, "149", old.partitionLabel(149))
+	require.Equal(t, "-1", old.partitionLabel(-1))
+	requireCounters()
+	probe(old, oldClient, oldCtx)
+	next, nextClient, nextCtx, stopNext := start("next")
+	probe(next, nextClient, nextCtx)
+	probe(old, oldClient, oldCtx)
+	stopOld()
+	probe(next, nextClient, nextCtx)
+	stopNext()
+	requireCounters()
 }
 
 func testWarmupMeasurements(t *testing.T, mirror bool) {

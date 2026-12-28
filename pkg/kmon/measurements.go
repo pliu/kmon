@@ -3,7 +3,6 @@ package kmon
 import (
 	"container/heap"
 	"context"
-	"fmt"
 	"strconv"
 	"time"
 
@@ -22,6 +21,11 @@ type probeMeasurements struct {
 	failed             failedProbeHistory
 	consumeGauge       prometheus.Gauge
 	lastConsumeSeconds float64
+
+	// Every successful probe increments both under Monitor.mu, so keep them
+	// after the first use instead of looking up the label each time.
+	produced prometheus.Counter
+	consumed prometheus.Counter
 }
 
 func (s *probeMeasurements) register(attempt *probeAttempt, now time.Time, warmingUp bool) {
@@ -54,7 +58,11 @@ type fetchObservation struct {
 func (m *Monitor) recordProduceSuccess(attempt *probeAttempt, now time.Time) {
 	p := m.measurementPartition(attempt.target)
 	m.producerAckStats[p].Add(now.Sub(attempt.sentAt).Milliseconds())
-	ProduceMessageCount.WithLabelValues(m.partitionLabel(p)).Inc()
+	state := &m.measurements[p]
+	if state.produced == nil {
+		state.produced = ProduceMessageCount.WithLabelValues(m.partitionLabel(p))
+	}
+	state.produced.Inc()
 	if attempt.held != nil {
 		m.recordObservation(p, attempt.timestamp, *attempt.held)
 	}
@@ -131,7 +139,10 @@ func (m *Monitor) recordObservation(partition int, timestamp int64, obs fetchObs
 		state.lastConsumeSeconds = seconds
 		state.consumeGauge.Set(seconds)
 	}
-	ConsumeMessageCount.WithLabelValues(m.partitionLabel(partition)).Inc()
+	if state.consumed == nil {
+		state.consumed = ConsumeMessageCount.WithLabelValues(m.partitionLabel(partition))
+	}
+	state.consumed.Inc()
 }
 
 // Keep the newest submitted failures by send time, regardless of callback order.
@@ -179,7 +190,7 @@ func (h *timestampHeap) Pop() any {
 }
 
 func (m *Monitor) partitionLabel(partition int) string {
-	return fmt.Sprintf("%d", partition)
+	return strconv.Itoa(partition)
 }
 
 func (m *Monitor) updateQuantilesLoop(ctx context.Context) {
