@@ -60,7 +60,7 @@ A **source** says where to read a value and has exactly one field, `{"file": "<p
 - kmon removes one trailing LF or CRLF from a password file, then checks that the rest is nonempty and contains no NUL. A file holding only a newline is rejected. So is one saved as UTF-16, which contains NUL bytes. Use UTF-8 or ASCII.
 - kmon uses a password from a variable exactly as it is, including any trailing newline.
 
-An explicit `null` for any of these fields causes startup to fail, so it cannot silently turn security off. An invalid setting or unreadable source stops startup before kmon contacts Kafka. The error names the field, never the configured value.
+An explicit `null` or empty string for any of these fields causes startup to fail. A `null` therefore cannot silently turn security off, and a template that fills in nothing cannot select another source or certificate name. Leave out a field you do not use. An invalid setting or unreadable source stops startup before kmon contacts Kafka. The error names the field, never the configured value.
 
 | Kafka listener | `tls` | `sasl` | Notes |
 | --- | --- | --- | --- |
@@ -142,8 +142,10 @@ A missing permission shows up in different places.
 | Missing | Symptom |
 | --- | --- |
 | Create, Delete or DescribeConfigs | The log reports `failed to reconcile topic` with `TOPIC_AUTHORIZATION_FAILED` when kmon next needs that permission. Create is needed to create or replace the topic, Delete only to replace an incompatible topic and DescribeConfigs to check an existing topic at startup. |
-| Write | Nothing is logged. `kmon_produce_message_failure_count` rises and `/ready` stays 503. |
+| Write | `kmon_produce_message_failure_count` rises with cause `callback_error` and `/ready` stays 503. If the user cannot write to any topic, kmon also logs `Kafka refused a producer ID` once with `CLUSTER_AUTHORIZATION_FAILED`. Nothing is logged if the user can write to other topics. |
 | Read, on either side | Nothing is logged. `kmon_consume_message_failure_count` rises while `kmon_produce_message_count` also rises, and `/ready` stays 503. |
+
+**Granting a missing permission needs no restart.** After a refused producer ID, kmon asks again every five seconds over a new connection and resumes as soon as a broker accepts. Brokers can learn of a new permission at different times, so this can take a few attempts. With slow sampling it also waits for the next sample. The monitor and its latency windows stay the same. The log then reports `Kafka granted a producer ID`.
 
 The [separate secured broker](#separate-secured-broker) exercise checks that the documented permissions are sufficient.
 
@@ -164,8 +166,9 @@ For a rejected producer, the logged cause narrows down the setting.
 | --- | --- |
 | `x509: certificate signed by unknown authority` | `tls.ca` must contain the authority that signed the broker's certificate. |
 | `SASL_AUTHENTICATION_FAILED` | `sasl.username` and `sasl.password`. kmon drops the broker's own message, because it can quote private data. |
+| `UNKNOWN_SERVER_ERROR` or another Kafka error | The broker's log has the details. kmon reports only the Kafka error and drops any message the broker adds. |
 | `EOF` | The broker closed the connection. Some do this instead of reporting a wrong password. The first failure can take about 30 seconds to appear. |
-| `TOPIC_AUTHORIZATION_FAILED` | The login works, but the user lacks Create, Delete or DescribeConfigs on `producerMonitoringTopic`. A missing Read or Write is not logged. See [Kafka permissions](#kafka-permissions). |
+| `TOPIC_AUTHORIZATION_FAILED` | The login works, but the user lacks Create, Delete or DescribeConfigs on `producerMonitoringTopic`. A missing Read is not logged, and a missing Write is reported differently. See [Kafka permissions](#kafka-permissions). |
 
 ## Metrics listener and shutdown
 
@@ -423,6 +426,9 @@ go test -race -count=1 -run '^(TestProducerTopic|TestServiceConfigSnapshot)$' ./
 # TLS and SASL on every connection, against in-process brokers
 go test -count=1 -v -run '^TestSecureConnections$' ./pkg/kmon
 go test -race -count=5 -run '^TestSecureConnections$' ./pkg/kmon
+
+# Write permission granted after startup
+go test -race -count=5 -run '^(TestWriteGrantedAfterStart|TestProducerAccess)$' ./pkg/kmon
 
 # TLS and SASL settings: validation, loading, redaction and client options
 go test -count=1 -v -run '^(TestSecurityConfig|TestClientSecurity|TestSASLErrorText)$' ./pkg/config ./pkg/clients

@@ -94,7 +94,7 @@ func GetKMonConfigFromBytes(data *[]byte) (*KMonConfig, error) {
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return nil, errors.New(jsonRequirement + ": unexpected trailing input")
 	}
-	if err := rejectNullSecurity(json.NewDecoder(bytes.NewReader(*data)), "", configShape); err != nil {
+	if err := checkSecurityValues(json.NewDecoder(bytes.NewReader(*data)), "", configShape); err != nil {
 		return nil, err
 	}
 	cfg.SampleFrequencyMs = int(cfg.Frequency)

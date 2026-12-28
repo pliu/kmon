@@ -324,6 +324,18 @@ func TestSecureProcess(t *testing.T) {
 			check: failsReconciliation(1, 40*time.Second, "SASL_AUTHENTICATION_FAILED"),
 		},
 		{
+			name: "SASL failure text with a generic code",
+			control: func(cluster *kfake.Cluster, message string) {
+				cluster.ControlKey(int16(kmsg.SASLAuthenticate), func(req kmsg.Request) (kmsg.Response, error, bool) {
+					cluster.KeepControl()
+					resp := req.ResponseKind().(*kmsg.SASLAuthenticateResponse)
+					resp.ErrorCode, resp.ErrorMessage = kerr.UnknownServerError.Code, &message
+					return resp, nil, true
+				})
+			},
+			check: failsReconciliation(1, 40*time.Second, "UNKNOWN_SERVER_ERROR"),
+		},
+		{
 			name: "topic creation rejection text", absent: true,
 			control: func(cluster *kfake.Cluster, message string) {
 				cluster.ControlKey(int16(kmsg.CreateTopics), func(req kmsg.Request) (kmsg.Response, error, bool) {

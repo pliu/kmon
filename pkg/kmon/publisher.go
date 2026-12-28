@@ -154,6 +154,10 @@ func (m *Monitor) publishLoop(ctx context.Context, queue <-chan *probeAttempt) {
 }
 
 func (m *Monitor) submitProbe(attempt *probeAttempt) {
+	producer, refusal := m.producerClient, error(nil)
+	if m.producerAccess != nil {
+		producer, refusal = m.producerAccess.producer(attempt.ctx)
+	}
 	record := &kgo.Record{
 		Topic:     m.producerTopic,
 		Partition: int32(attempt.target),
@@ -161,7 +165,13 @@ func (m *Monitor) submitProbe(attempt *probeAttempt) {
 	}
 	m.mu.Lock()
 	now := m.clock.now()
-	if !m.checkProbeLocked(attempt, now) {
+	live := m.checkProbeLocked(attempt, now)
+	if live && refusal != nil {
+		// Count this like the error the client would have reported.
+		m.finishProbeLocked(attempt, probeFailed, callbackError, now)
+		live = false
+	}
+	if !live {
 		m.releaseLocked(attempt)
 		m.mu.Unlock()
 		return
@@ -170,7 +180,7 @@ func (m *Monitor) submitProbe(attempt *probeAttempt) {
 	m.mu.Unlock()
 
 	record.Value = strconv.AppendInt(nil, attempt.timestamp, 10)
-	m.producerClient.Produce(attempt.ctx, record, func(_ *kgo.Record, err error) {
+	producer.Produce(attempt.ctx, record, func(_ *kgo.Record, err error) {
 		m.completeProbe(attempt, err)
 	})
 }

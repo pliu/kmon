@@ -220,6 +220,16 @@ func TestSecurityConfig(t *testing.T) {
 				{`"sasl":{"password":null}`, object + ".sasl.password expected object"},
 				{`"sasl":{"password":{"file":"sentinel","env":null}}`, object + ".sasl.password.env expected string"},
 
+				{`"tls":{"serverName":""}`, object + ".tls.serverName expected nonempty string"},
+				{`"tls":{"ca":{"file":""}}`, object + ".tls.ca.file expected nonempty string"},
+				{`"tls":{"certificate":{"file":"sentinel","env":""}}`, object + ".tls.certificate.env expected nonempty string"},
+				{`"tls":{"privateKey":{"file":"","env":"sentinel"}}`, object + ".tls.privateKey.file expected nonempty string"},
+				{`"sasl":{"mechanism":""}`, object + ".sasl.mechanism expected nonempty string"},
+				{`"sasl":{"username":""}`, object + ".sasl.username expected nonempty string"},
+				{`"sasl":{"password":{"file":"","env":"sentinel"}}`, object + ".sasl.password.file expected nonempty string"},
+				{`"sasl":{"password":{"env":"","env":"sentinel"}}`, object + ".sasl.password.env expected nonempty string"},
+				{`"TLS":{"SERVERNAME":""},"tls":{"serverName":"sentinel"}`, object + ".tls.serverName expected nonempty string"},
+
 				{`"tls":null,"tls":{}`, object + ".tls expected object"},
 				{`"tls":{},"tls":null`, object + ".tls expected object"},
 				{`"TLS":null,"tls":{}`, object + ".tls expected object"},
@@ -312,6 +322,8 @@ func TestSecurityConfig(t *testing.T) {
 
 		t.Run("reads nothing", func(t *testing.T) {
 			cfg := parseConfig(t, mirrorExample).ConsumerKafkaConfig
+			// This host can have the documented files.
+			cfg.TLS.CA.File = filepath.Join(t.TempDir(), "missing")
 			require.NoError(t, cfg.ValidateSecurity())
 			_, err := cfg.LoadSecurity()
 			require.EqualError(t, err, "tls.ca is missing")
@@ -381,15 +393,15 @@ func testSecuritySources(t *testing.T) {
 		{name: "pipe", source: path(pipe), failure: "not a regular file"},
 		{name: "device", source: path(os.DevNull), failure: "not a regular file"},
 		{name: "NUL in file", source: file("sentinel\x00"), failure: "invalid"},
-		{name: "unset variable", source: path(""), failure: "missing"},
+		{name: "unset variable", failure: "missing", source: func(t *testing.T) Source {
+			t.Setenv(variable, "") // Restores the original value.
+			require.NoError(t, os.Unsetenv(variable))
+			return Source{Env: variable}
+		}},
 		{name: "empty variable", source: env(""), failure: "empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			source := tc.source(t)
-			if source == (Source{}) {
-				source.Env = variable + "_UNSET"
-			}
-			encoded, err := json.Marshal(source)
+			encoded, err := json.Marshal(tc.source(t))
 			require.NoError(t, err)
 			eachSide(t, func(t *testing.T, _ string, decode func(string) (*KafkaConfig, error)) {
 				cfg, err := decode(`"sasl":{"mechanism":"PLAIN","username":"sentinel","password":` + string(encoded) + `}`)
@@ -657,6 +669,39 @@ func testLoadSecurity(t *testing.T) {
 	})
 
 	eachSide(t, func(t *testing.T, object string, decode func(string) (*KafkaConfig, error)) {
+		// Loaded material must not stand in for different settings.
+		t.Run("changed after loading", func(t *testing.T) {
+			_, loaded := load(t, decode)
+			for name, change := range map[string]func(*KafkaConfig){
+				"tls removed":         func(c *KafkaConfig) { c.TLS = nil },
+				"tls replaced":        func(c *KafkaConfig) { c.TLS = &TLSConfig{} },
+				"tls CA":              func(c *KafkaConfig) { c.TLS.CA.File = "/sentinel" },
+				"tls server name":     func(c *KafkaConfig) { c.TLS.ServerName = "sentinel" },
+				"tls certificate":     func(c *KafkaConfig) { *c.TLS.Certificate = Source{Env: variable} },
+				"tls key":             func(c *KafkaConfig) { *c.TLS.PrivateKey = Source{Env: variable} },
+				"sasl removed":        func(c *KafkaConfig) { c.SASL = nil },
+				"sasl mechanism":      func(c *KafkaConfig) { c.SASL.Mechanism = "PLAIN" },
+				"sasl username":       func(c *KafkaConfig) { c.SASL.Username = "sentinel" },
+				"sasl password":       func(c *KafkaConfig) { c.SASL.Password.Env = "SENTINEL" },
+				"sasl invalid source": func(c *KafkaConfig) { c.SASL.Password = nil },
+			} {
+				t.Run(name, func(t *testing.T) {
+					changed := loaded.Clone()
+					changed.SeedBrokers = []string{"destination"}
+					again, err := changed.LoadSecurity()
+					require.NoError(t, err, "other fields can change")
+					require.Same(t, loaded.Security(), again.Security())
+
+					change(changed)
+					field, _, _ := strings.Cut(name, " ")
+					again, err = changed.LoadSecurity()
+					require.EqualError(t, err, field+" is invalid: it changed after the settings were loaded")
+					require.Nil(t, again)
+					require.NoError(t, loaded.ValidateSecurity(), "copies are independent")
+				})
+			}
+		})
+
 		t.Run("redaction", func(t *testing.T) {
 			_, loaded := load(t, decode)
 			whole := &KMonConfig{ProducerKafkaConfig: loaded}

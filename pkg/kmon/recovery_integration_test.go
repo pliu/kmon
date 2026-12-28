@@ -209,13 +209,16 @@ func TestKMonMirrorDestinationRecovery(t *testing.T) {
 	target := serviceTarget{destination: dest, destinationID: d1, installations: 1}
 	start, err := startup.waitService(k.currentMonitor, target)
 	require.NoError(t, err)
-	producer := start.monitor.producerClient
+	// A refused producer can still be replaced. The accepted one is final.
+	access := start.monitor.producerAccess
+	require.NoError(t, startup.poll("accepted producer", func() (bool, error) { return access.accepted.Load(), nil }))
+	producer := access.client
 	require.NotNil(t, producer)
 	target.id, target.unchanged = start.id, &start
 	before := relayUntilGrowth(t, startup, k, target, 0)
 	_, err = startup.waitService(k.currentMonitor, target)
 	require.NoError(t, err)
-	require.Same(t, producer, start.monitor.producerClient)
+	require.Same(t, producer, access.client)
 	t.Logf("before deletion %s producer=%p %s", start, producer, f.events.snapshot())
 
 	remove := dest.phase("delete mirror destination", 8*time.Second)
@@ -235,7 +238,7 @@ func TestKMonMirrorDestinationRecovery(t *testing.T) {
 	defer recovery.cancel()
 	_, err = recovery.waitService(k.currentMonitor, absent)
 	require.NoError(t, err)
-	require.Same(t, producer, start.monitor.producerClient)
+	require.Same(t, producer, access.client)
 
 	target.destinationID = createMirrorDestination(t, recovery.ctx, dest, d1)
 	// Even if every D1 write was still buffered, it cannot supply this baseline.
@@ -244,7 +247,7 @@ func TestKMonMirrorDestinationRecovery(t *testing.T) {
 	require.Greater(t, after.next, before.next)
 	final, err := recovery.waitService(k.currentMonitor, target)
 	require.NoError(t, err)
-	require.Same(t, producer, final.monitor.producerClient)
+	require.Same(t, producer, final.monitor.producerAccess.client)
 	t.Logf("after recreation %s producer=%p %s", final, producer, f.events.snapshot())
 }
 

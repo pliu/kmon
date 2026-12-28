@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net/netip"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -46,6 +47,10 @@ type Security struct {
 }
 
 type material struct {
+	// The settings this was loaded from, to notice later changes.
+	tlsSettings  *TLSConfig
+	saslSettings *SASLConfig
+
 	tls                           *tlsMaterial // Nil without TLS.
 	mechanism, username, password string
 }
@@ -138,14 +143,21 @@ func invalidField(field, reason string) error {
 }
 
 // ValidateSecurity checks the shape of the TLS and SASL settings without
-// reading any file or variable. It also rejects settings added to a loaded
-// config, because the loaded material would silently leave them out.
+// reading any file or variable. It also rejects a loaded config whose settings
+// have changed since. The loaded material would silently replace the new ones,
+// and could send one cluster's credentials to another.
 func (cfg *KafkaConfig) ValidateSecurity() error {
-	const added = "it was added after the settings were loaded"
-	if t := cfg.TLS; t != nil {
-		if cfg.security != nil && cfg.security.material.tls == nil {
-			return invalidField("tls", added)
+	if cfg.security != nil {
+		const changed = "it changed after the settings were loaded"
+		loaded := cfg.security.material
+		if !reflect.DeepEqual(cfg.TLS, loaded.tlsSettings) {
+			return invalidField("tls", changed)
 		}
+		if !reflect.DeepEqual(cfg.SASL, loaded.saslSettings) {
+			return invalidField("sasl", changed)
+		}
+	}
+	if t := cfg.TLS; t != nil {
 		if t.CA != nil {
 			if err := t.CA.validate("tls.ca"); err != nil {
 				return err
@@ -164,9 +176,6 @@ func (cfg *KafkaConfig) ValidateSecurity() error {
 		}
 	}
 	if s := cfg.SASL; s != nil {
-		if cfg.security != nil && cfg.security.material.mechanism == "" {
-			return invalidField("sasl", added)
-		}
 		switch s.Mechanism {
 		case "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512":
 		case "":
@@ -224,7 +233,8 @@ func ValidHostName(host string) bool {
 }
 
 // LoadSecurity validates the settings, reads each source once and returns a
-// deep copy holding the result. A loaded config is copied without reading again.
+// deep copy holding the result. A loaded config is copied without reading
+// again. To load changed settings, build a new KafkaConfig from them.
 func (cfg *KafkaConfig) LoadSecurity() (*KafkaConfig, error) {
 	if err := cfg.ValidateSecurity(); err != nil {
 		return nil, err
@@ -236,7 +246,9 @@ func (cfg *KafkaConfig) LoadSecurity() (*KafkaConfig, error) {
 	if cfg.TLS == nil && cfg.SASL == nil {
 		return loaded, nil
 	}
-	m := new(material)
+	// Keep separate copies, because the caller can change the returned config.
+	settings := cfg.Clone()
+	m := &material{tlsSettings: settings.TLS, saslSettings: settings.SASL}
 	sources := sourceCache{}
 	if cfg.TLS != nil {
 		var err error
@@ -511,11 +523,13 @@ var (
 	configShape = shape{"producerKafkaConfig": kafkaShape, "consumerKafkaConfig": kafkaShape}
 )
 
-// rejectNullSecurity checks every occurrence of the security fields.
-// encoding/json turns null into an absent pointer, which would silently
-// downgrade a connection to plaintext. The input has already passed the typed
-// decoder, so any other value has the right type.
-func rejectNullSecurity(dec *json.Decoder, path string, fields shape) error {
+// checkSecurityValues rejects null and empty strings in every occurrence of
+// the security fields. encoding/json turns null into an absent pointer, which
+// would silently downgrade a connection to plaintext. An empty string looks
+// like an omitted field after decoding, so a failed template substitution
+// could select another secret source or certificate name. The input has already
+// passed the typed decoder, so any other value has the right type.
+func checkSecurityValues(dec *json.Decoder, path string, fields shape) error {
 	token, err := dec.Token()
 	if err != nil {
 		return configDecodeError(err)
@@ -526,6 +540,9 @@ func rejectNullSecurity(dec *json.Decoder, path string, fields shape) error {
 			return typeError(path, "string")
 		}
 		return typeError(path, "object")
+	}
+	if token == "" && fields == nil {
+		return typeError(path, "nonempty string")
 	}
 	if token != json.Delim('{') {
 		return nil
@@ -546,7 +563,7 @@ func rejectNullSecurity(dec *json.Decoder, path string, fields shape) error {
 		if path != "" {
 			child = path + "." + name
 		}
-		if err := rejectNullSecurity(dec, child, fields[name]); err != nil {
+		if err := checkSecurityValues(dec, child, fields[name]); err != nil {
 			return err
 		}
 	}

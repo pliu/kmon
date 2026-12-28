@@ -266,6 +266,27 @@ func TestAuthenticationErrorRedaction(t *testing.T) {
 				}
 			}
 
+			// The broker can choose any other code, or even an unknown one. Keep
+			// what kmon added in front.
+			for _, want := range []*kerr.Error{kerr.UnknownServerError, kerr.TopicAuthorizationFailed, kerr.CoordinatorLoadInProgress} {
+				reply := fmt.Errorf("%w: rejected %s", want, sentinel)
+				shards := &kadm.ShardErrors{Name: "DescribeConfigs", Errs: []kadm.ShardError{{Err: reply}, {Err: reply}}}
+				for prefix, cause := range map[string]error{
+					"":                                   reply,
+					"cannot correct topic: named read: ": fmt.Errorf("cannot correct topic: %w", fmt.Errorf("named read: %w", reply)),
+					"configs: request DescribeConfigs has 2 separate shard errors, first: ": fmt.Errorf("configs: %w", shards),
+				} {
+					err := newTopicScript().tm.finishReconciliation(ctx, cause, pass.ctxErr)
+					text := fmt.Sprintf("reconcile topic %q: %s%s", identityTopic, prefix, want)
+					if pass.ctxErr != nil {
+						text += ": " + pass.ctxErr.Error()
+					}
+					require.EqualError(t, err, text)
+					require.ErrorIs(t, err, want)
+					require.Equal(t, pass.ctxErr != nil, errors.Is(err, context.DeadlineExceeded))
+				}
+			}
+
 			t.Run("other errors keep their text", func(t *testing.T) {
 				cause := fmt.Errorf("dial broker.example:9093: %w", kerr.RequestTimedOut)
 				want := fmt.Sprintf("reconcile topic %q: %s", identityTopic, cause)

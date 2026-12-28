@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -284,20 +285,32 @@ func (tm *TopicManager) reconcileLocked(ctx context.Context, early bool) error {
 	return tm.finishReconciliation(ctx, err, timeoutCtx.Err())
 }
 
-// franz-go appends the broker's message to authentication errors. It can
-// quote a username, so keep only the Kafka error itself.
-func redactAuthenticationError(err error) error {
+// franz-go appends the broker's message to authentication errors, whatever
+// their code. It can quote a username, so drop everything that follows the
+// Kafka error's own text. Text in front of it comes from kmon or its libraries.
+func redactBrokerText(err error) error {
 	for _, authErr := range []error{kerr.SaslAuthenticationFailed, kerr.UnsupportedSaslMechanism, kerr.IllegalSaslState} {
 		if errors.Is(err, authErr) {
 			return authErr
 		}
 	}
-	return err
+	var kafkaErr *kerr.Error
+	if !errors.As(err, &kafkaErr) {
+		return err
+	}
+	local, broker, found := strings.Cut(err.Error(), kafkaErr.Error())
+	switch {
+	case !found:
+		return kafkaErr
+	case broker == "":
+		return err
+	}
+	return fmt.Errorf("%s%w", local, kafkaErr)
 }
 
 func (tm *TopicManager) finishReconciliation(parent context.Context, err, ctxErr error) error {
 	if err != nil {
-		err = redactAuthenticationError(err)
+		err = redactBrokerText(err)
 		if ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = fmt.Errorf("%w: %w", err, ctxErr)
 		}

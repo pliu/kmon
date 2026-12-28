@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -47,11 +48,13 @@ func TestClientSecurity(t *testing.T) {
 			})
 
 			t.Run("fails closed", func(t *testing.T) {
+				t.Setenv(passwordVariable, "") // Restores the original value.
+				require.NoError(t, os.Unsetenv(passwordVariable))
 				client, err := create(securedConfig())
 				require.EqualError(t, err, "sasl.password is missing")
 				require.Nil(t, client)
 
-				// Loading twice does not pick up settings added in between.
+				// Loading twice does not pick up settings changed in between.
 				t.Setenv(passwordVariable, "password")
 				for want, remove := range map[string]func(*config.KafkaConfig){
 					"tls is invalid":  func(cfg *config.KafkaConfig) { cfg.TLS = nil },
@@ -66,6 +69,17 @@ func TestClientSecurity(t *testing.T) {
 					require.ErrorContains(t, err, want)
 					require.Nil(t, client)
 				}
+
+				// A copy pointed at another cluster must not send this one's
+				// credentials there.
+				loaded, err := securedConfig().LoadSecurity()
+				require.NoError(t, err)
+				other := loaded.Clone()
+				other.SeedBrokers = []string{"127.0.0.1:29092"}
+				other.SASL = &config.SASLConfig{Mechanism: "SCRAM-SHA-512", Username: "other", Password: &config.Source{File: "/missing"}}
+				client, err = create(other)
+				require.ErrorContains(t, err, "sasl is invalid")
+				require.Nil(t, client)
 			})
 		})
 	}

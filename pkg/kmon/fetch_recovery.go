@@ -186,7 +186,7 @@ func (m *Monitor) openIncident(first kgo.FetchError, now time.Time) {
 		instanceUUID: m.instanceUUID,
 		topic:        first.Topic,
 		partition:    first.Partition,
-		err:          first.Err,
+		err:          redactBrokerText(first.Err),
 		observedAt:   now,
 	}
 	m.incident.Store(incident)

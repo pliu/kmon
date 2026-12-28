@@ -16,8 +16,9 @@ import (
 )
 
 type Monitor struct {
-	producerClient   clients.KgoClient
+	producerClient   clients.KgoClient // Producer for injected clients. Otherwise producerAccess may replace it.
 	producerTopic    string
+	producerAccess   *producerAccess // Nil for injected clients.
 	consumerClient   clients.KgoClient
 	consumerFactory  func() (clients.KgoClient, error)
 	consumerTopic    string
@@ -171,9 +172,26 @@ func NewMonitorFromConfig(cfg *config.KMonConfig, partitions int) (*Monitor, err
 	instanceUUID := uuid.NewString()
 
 	m := newMonitorWithClients(producerClient, cfg.ProducerMonitoringTopic, consumerClient, instanceUUID, partitions, sampleFrequency, statsWindow, isMirror, capacity)
+	replacement := producerConfig.Clone()
+	m.producerAccess = &producerAccess{
+		client: producerClient,
+		newClient: func() (idempotentClient, error) {
+			// A new client asks its first seed. Start with another one each
+			// time, in case that broker is slow to learn of a permission.
+			seeds := replacement.SeedBrokers
+			replacement.SeedBrokers = append(seeds[1:], seeds[0])
+			return clients.GetProbeClient(replacement, capacity, probeDeliveryBudget)
+		},
+		now:          m.clock.now,
+		logger:       &log.DefaultLogger,
+		topic:        m.producerTopic,
+		instanceUUID: instanceUUID,
+	}
 	if isMirror {
 		m.consumerTopic = cfg.ConsumerMonitoringTopic
 		m.consumerFactory = consumerFactory
+	} else {
+		m.producerAccess.consuming = producerClient
 	}
 	return m, nil
 }
@@ -244,10 +262,14 @@ func (m *Monitor) Start(ctx context.Context) {
 
 // Call before Start or after the publisher and consumer have joined.
 func (m *Monitor) closeClients() {
-	if m.producerClient != nil {
-		m.producerClient.Close()
+	producer := m.producerClient
+	if m.producerAccess != nil {
+		producer = m.producerAccess.client
 	}
-	if m.consumerClient != nil && m.consumerClient != m.producerClient {
+	if producer != nil {
+		producer.Close()
+	}
+	if m.consumerClient != nil && m.consumerClient != producer {
 		m.consumerClient.Close()
 	}
 }
