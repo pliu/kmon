@@ -109,17 +109,29 @@ func testSharedSuccessCounters(t *testing.T) {
 		_, got := gatherMeasurements(t)
 		require.Equal(t, want, got)
 	}
-	probe := func(m *Monitor, client *probeClient, ctx context.Context) {
+	// Earlier tests may have created the series already, so check the handles too.
+	requireHandles := func(m *Monitor, produced, consumed bool) {
+		t.Helper()
+		m.mu.Lock()
+		state := m.measurements[partition]
+		m.mu.Unlock()
+		require.Equal(t, produced, state.produced != nil, "produced counter handle")
+		require.Equal(t, consumed, state.consumed != nil, "consumed counter handle")
+	}
+	probe := func(m *Monitor, client *probeClient, ctx context.Context, first bool) {
 		t.Helper()
 		m.publishProbe(ctx, partition)
 		sent := await(t, client.probes)
 		// No series may appear before the first success.
+		requireHandles(m, !first, !first)
 		requireCounters()
 		sent.complete(&sent.record, nil)
 		want[counterSeries{producedMetric, "2"}]++
+		requireHandles(m, true, !first)
 		requireCounters()
 		m.handleConsumedRecord(&sent.record, time.Now())
 		want[counterSeries{consumedMetric, "2"}]++
+		requireHandles(m, true, true)
 		requireCounters()
 	}
 	start := func(id string) (*Monitor, *probeClient, context.Context, func()) {
@@ -134,12 +146,12 @@ func testSharedSuccessCounters(t *testing.T) {
 	require.Equal(t, "149", old.partitionLabel(149))
 	require.Equal(t, "-1", old.partitionLabel(-1))
 	requireCounters()
-	probe(old, oldClient, oldCtx)
+	probe(old, oldClient, oldCtx, true)
 	next, nextClient, nextCtx, stopNext := start("next")
-	probe(next, nextClient, nextCtx)
-	probe(old, oldClient, oldCtx)
+	probe(next, nextClient, nextCtx, true)
+	probe(old, oldClient, oldCtx, false)
 	stopOld()
-	probe(next, nextClient, nextCtx)
+	probe(next, nextClient, nextCtx, false)
 	stopNext()
 	requireCounters()
 }

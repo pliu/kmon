@@ -371,13 +371,15 @@ func testIncidentBoundaries(t *testing.T, mirror bool) {
 		cfg.ConsumerKafkaConfig = &config.KafkaConfig{SeedBrokers: []string{"127.0.0.1:29092"}}
 		topic = "destination"
 	}
-	// Keep the subscription chosen by the constructor, but script all I/O.
-	m, err := NewMonitorFromConfig(cfg, 3)
+	configured, err := NewMonitorFromConfig(cfg, 3)
 	require.NoError(t, err)
-	m.closeClients()
-	m.consumerFactory = nil // Shared test client has no independent subscription.
+	configured.closeClients()
+	require.Equal(t, topic, configured.consumerTopic)
+
+	// Keep the subscription chosen by the constructor, but script all I/O.
 	client := newProbeClient()
-	m.producerClient, m.consumerClient = client, client
+	m := NewMonitorWithClients(client, cfg.ProducerMonitoringTopic, client, "id", 3, time.Second, time.Minute, mirror)
+	m.consumerTopic = configured.consumerTopic
 	clock := useManualClock(m)
 	waits := holdPollDelays(m)
 	capture := captureIncidents(m)

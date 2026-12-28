@@ -511,37 +511,50 @@ func (s *Source) redact() {
 	}
 }
 
-// A shape lists the fields of an object. A nil shape is a string.
-type shape map[string]shape
+// A shape describes a value that checkConfigValues inspects.
+type shape struct {
+	expected string           // The type to report for null. Empty permits null.
+	fields   map[string]shape // The inspected fields of an object.
+}
 
 var (
-	sourceShape = shape{"file": nil, "env": nil}
-	kafkaShape  = shape{
-		"tls":  {"ca": sourceShape, "serverName": nil, "certificate": sourceShape, "privateKey": sourceShape},
-		"sasl": {"mechanism": nil, "username": nil, "password": sourceShape},
-	}
-	configShape = shape{"producerKafkaConfig": kafkaShape, "consumerKafkaConfig": kafkaShape}
+	stringShape  = shape{expected: "string"}
+	integerShape = shape{expected: "integer"}
+	sourceShape  = shape{"object", map[string]shape{"file": stringShape, "env": stringShape}}
+	tlsShape     = shape{"object", map[string]shape{
+		"ca": sourceShape, "serverName": stringShape, "certificate": sourceShape, "privateKey": sourceShape,
+	}}
+	saslShape = shape{"object", map[string]shape{
+		"mechanism": stringShape, "username": stringShape, "password": sourceShape,
+	}}
+	// The Kafka objects themselves keep the usual handling of null.
+	kafkaShape  = shape{fields: map[string]shape{"tls": tlsShape, "sasl": saslShape}}
+	configShape = shape{fields: map[string]shape{
+		"producerKafkaConfig":             kafkaShape,
+		"consumerKafkaConfig":             kafkaShape,
+		"sampleFrequencyMs":               integerShape,
+		"statsWindowSeconds":              integerShape,
+		"topicReconciliationFrequencyMin": integerShape,
+	}}
 )
 
-// checkSecurityValues rejects null and empty strings in every occurrence of
-// the security fields. encoding/json turns null into an absent pointer, which
-// would silently downgrade a connection to plaintext. An empty string looks
-// like an omitted field after decoding, so a failed template substitution
-// could select another secret source or certificate name. The input has already
-// passed the typed decoder, so any other value has the right type.
-func checkSecurityValues(dec *json.Decoder, path string, fields shape) error {
+// checkConfigValues rejects null for the timing and security fields, and empty
+// strings for the security fields. It checks every occurrence, so a repeated
+// key cannot hide one. encoding/json ignores null for an int and turns it into
+// an absent pointer, which would silently downgrade a connection to plaintext.
+// An empty string looks like an omitted field after decoding, so a failed
+// template substitution could select another secret source or certificate name.
+// The input has already passed the typed decoder, so any other value has the
+// right type.
+func checkConfigValues(dec *json.Decoder, path string, value shape) error {
 	token, err := dec.Token()
 	if err != nil {
 		return configDecodeError(err)
 	}
-	// The Kafka objects themselves keep the usual handling of null.
-	if token == nil && strings.Contains(path, ".") {
-		if fields == nil {
-			return typeError(path, "string")
-		}
-		return typeError(path, "object")
+	if token == nil && value.expected != "" {
+		return typeError(path, value.expected)
 	}
-	if token == "" && fields == nil {
+	if token == "" {
 		return typeError(path, "nonempty string")
 	}
 	if token != json.Delim('{') {
@@ -552,7 +565,7 @@ func checkSecurityValues(dec *json.Decoder, path string, fields shape) error {
 		if err != nil {
 			return configDecodeError(err)
 		}
-		name, ok := fields.match(key)
+		name, ok := value.match(key)
 		if !ok {
 			if err := dec.Decode(new(json.RawMessage)); err != nil {
 				return configDecodeError(err)
@@ -563,7 +576,7 @@ func checkSecurityValues(dec *json.Decoder, path string, fields shape) error {
 		if path != "" {
 			child = path + "." + name
 		}
-		if err := checkSecurityValues(dec, child, fields[name]); err != nil {
+		if err := checkConfigValues(dec, child, value.fields[name]); err != nil {
 			return err
 		}
 	}
@@ -576,7 +589,7 @@ func checkSecurityValues(dec *json.Decoder, path string, fields shape) error {
 // match finds a field the way the typed decoder does, ignoring case.
 func (s shape) match(key json.Token) (string, bool) {
 	text, _ := key.(string)
-	for name := range s {
+	for name := range s.fields {
 		if strings.EqualFold(name, text) {
 			return name, true
 		}

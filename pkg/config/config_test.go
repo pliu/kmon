@@ -81,10 +81,10 @@ func TestJSONConfig(t *testing.T) {
 		{"YAML", "producerMonitoringTopic: private", "invalid syntax at byte 1"},
 		{"malformed", `{"producerMonitoringTopic":private}`, "invalid syntax at byte 28"},
 		{"truncated", `{"producerMonitoringTopic":"private"`, "incomplete JSON"},
-		{"second object", `{}{"producerMonitoringTopic":"private"}`, "trailing input"},
-		{"extra null", `{} null`, "trailing input"},
-		{"extra scalar", `{} "private"`, "trailing input"},
-		{"garbage", `{} private`, "trailing input"},
+		{"second object", `{}{"producerMonitoringTopic":"private"}`, "unexpected trailing input"},
+		{"extra null", `{} null`, "unexpected trailing input"},
+		{"extra scalar", `{} "private"`, "unexpected trailing input"},
+		{"garbage", `{} private`, "unexpected trailing input"},
 		{"overflow", `{"sampleFrequencyMs":` + overflow + `}`, "sampleFrequencyMs expected integer"},
 		{"null frequency", `{"sampleFrequencyMs":null}`, "sampleFrequencyMs expected integer"},
 		{"null window", `{"statsWindowSeconds":null}`, "statsWindowSeconds expected integer"},
@@ -107,10 +107,11 @@ func TestJSONConfig(t *testing.T) {
 			data := []byte(tc.input)
 			cfg, err := GetKMonConfigFromBytes(&data)
 			require.Nil(t, cfg)
-			require.ErrorContains(t, err, "one JSON configuration object is required")
+			want := "one JSON configuration object is required"
 			if tc.detail != "" {
-				require.ErrorContains(t, err, tc.detail)
+				want += ": " + tc.detail
 			}
+			require.EqualError(t, err, want)
 			for _, value := range []string{"private", overflow, "'p'", "\n"} {
 				require.NotContains(t, err.Error(), value)
 			}
